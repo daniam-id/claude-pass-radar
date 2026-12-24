@@ -146,6 +146,7 @@ class RecheckTests(unittest.TestCase):
                 self.NOW, sent, verify=lambda code: "invalid", react=failing_react
             )
         self.assertFalse(sent["AbCdEf1234"]["reacted"])
+        self.assertNotIn("died_at", sent["AbCdEf1234"])
         self.assertEqual(sent["AbCdEf1234"]["last_checked_at"], self.NOW)
 
         def working_react(message_id, emoji="🔴"):
@@ -156,6 +157,34 @@ class RecheckTests(unittest.TestCase):
         )
         self.assertEqual(attempts, ["msg-1", "msg-1"])
         self.assertTrue(sent["AbCdEf1234"]["reacted"])
+        self.assertEqual(sent["AbCdEf1234"]["died_at"], self.NOW + 300)
+
+    def test_missing_message_id_skips_react_and_stops_checking(self):
+        entry = self._entry()
+        del entry["message_id"]
+        sent = {"AbCdEf1234": entry}
+        reactions = []
+        with self.assertLogs("wa_recheck", level="WARNING"):
+            wa_recheck.recheck(
+                self.NOW,
+                sent,
+                verify=lambda code: "invalid",
+                react=lambda mid: reactions.append(mid),
+            )
+        self.assertEqual(reactions, [])
+        self.assertIn("AbCdEf1234", sent)
+        self.assertTrue(sent["AbCdEf1234"]["reacted"])
+        self.assertNotIn("died_at", sent["AbCdEf1234"])
+
+        verify_calls = []
+        wa_recheck.recheck(
+            self.NOW + 1000,
+            sent,
+            verify=lambda code: verify_calls.append(code) or "invalid",
+            react=lambda mid: reactions.append(mid),
+        )
+        self.assertEqual(verify_calls, [])
+        self.assertEqual(reactions, [])
 
     def test_verify_exception_treated_as_unverified(self):
         sent = {"AbCdEf1234": self._entry()}

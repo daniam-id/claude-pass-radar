@@ -36,14 +36,20 @@ def recheck(now: float, sent: dict, verify=radar.verify_code, react=wa.add_react
             logger.warning("wa_recheck: verify failed for %s: %s", code, exc)
             status = "unverified"
         if status == "invalid":
+            message_id = entry.get("message_id")
+            if not message_id:
+                logger.warning("wa_recheck: missing message_id for %s; skipping react", code)
+                entry["reacted"] = True
+                entry["last_checked_at"] = now
+                continue
             try:
-                react(entry.get("message_id", ""))
+                react(message_id)
             except Exception as exc:  # noqa: BLE001 - retry later
                 logger.warning("wa_recheck: react failed for %s: %s", code, exc)
             else:
                 entry["reacted"] = True
+                entry["died_at"] = now
             entry["last_checked_at"] = now
-            entry["died_at"] = now
         else:
             entry["last_checked_at"] = now
     return sent
