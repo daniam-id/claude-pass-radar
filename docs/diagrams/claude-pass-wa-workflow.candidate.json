@@ -1,0 +1,261 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "Claude Pass ke Grup WhatsApp",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "output": "docs/diagrams/claude-pass-wa-workflow.html"
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "lanes": [
+    {
+      "id": "radar",
+      "label": "Radar (VPS)"
+    },
+    {
+      "id": "waha",
+      "label": "WAHA"
+    },
+    {
+      "id": "check",
+      "label": "Recheck Loop"
+    },
+    {
+      "id": "ex",
+      "label": "Edge Cases",
+      "variant": "exception"
+    }
+  ],
+  "mainPath": [
+    "src",
+    "agg",
+    "ver",
+    "gate",
+    "send",
+    "grp",
+    "sent",
+    "tick",
+    "vgate",
+    "react"
+  ],
+  "nodes": [
+    {
+      "id": "src",
+      "lane": "radar",
+      "type": "external",
+      "label": "Sumber Publik",
+      "sublabel": "reddit · HN · telegram · RSS"
+    },
+    {
+      "id": "agg",
+      "lane": "radar",
+      "type": "backend",
+      "label": "Kandidat Baru",
+      "sublabel": "dedupe semua sumber"
+    },
+    {
+      "id": "ver",
+      "lane": "radar",
+      "type": "backend",
+      "label": "Verify Code",
+      "sublabel": "claude.ai referral API"
+    },
+    {
+      "id": "gate",
+      "lane": "radar",
+      "type": "security",
+      "label": "Hanya Valid?",
+      "sublabel": "invalid dan unverified dibuang"
+    },
+    {
+      "id": "send",
+      "lane": "waha",
+      "type": "messagebus",
+      "label": "sendText",
+      "sublabel": "POST /api/sendText"
+    },
+    {
+      "id": "grp",
+      "lane": "waha",
+      "type": "external",
+      "label": "Grup WhatsApp",
+      "sublabel": "satu pesan per link"
+    },
+    {
+      "id": "sent",
+      "lane": "radar",
+      "type": "database",
+      "label": "sent.json",
+      "sublabel": "message_id plus sent_at"
+    },
+    {
+      "id": "tick",
+      "lane": "check",
+      "type": "backend",
+      "label": "Tiap 5 Menit",
+      "sublabel": "lewat 300 detik sejak cek"
+    },
+    {
+      "id": "vgate",
+      "lane": "check",
+      "type": "security",
+      "label": "Masih Valid?",
+      "sublabel": "jawaban API verify"
+    },
+    {
+      "id": "react",
+      "lane": "check",
+      "type": "messagebus",
+      "label": "React Merah",
+      "sublabel": "PUT /api/reaction"
+    },
+    {
+      "id": "drop",
+      "lane": "radar",
+      "type": "security",
+      "label": "Dibuang",
+      "sublabel": "tidak pernah dikirim"
+    },
+    {
+      "id": "pend",
+      "lane": "ex",
+      "type": "database",
+      "label": "pending.json",
+      "sublabel": "gagal kirim, retry 30 menit"
+    },
+    {
+      "id": "unv",
+      "lane": "ex",
+      "type": "security",
+      "label": "Unverified",
+      "sublabel": "tidak di-react, cek lagi"
+    }
+  ],
+  "edges": [
+    {
+      "id": "scan",
+      "from": "src",
+      "to": "agg",
+      "label": "scan 60 detik",
+      "variant": "emphasis"
+    },
+    {
+      "id": "dedupe",
+      "from": "agg",
+      "to": "ver",
+      "label": "kandidat baru",
+      "variant": "emphasis"
+    },
+    {
+      "id": "check",
+      "from": "ver",
+      "to": "gate",
+      "variant": "emphasis"
+    },
+    {
+      "id": "pass",
+      "from": "gate",
+      "to": "send",
+      "label": "valid, susun pesan",
+      "variant": "emphasis"
+    },
+    {
+      "id": "fail",
+      "from": "gate",
+      "to": "drop",
+      "label": "invalid atau unverified",
+      "variant": "security",
+      "role": "error"
+    },
+    {
+      "id": "post",
+      "from": "send",
+      "to": "grp",
+      "label": "kirim link",
+      "variant": "emphasis"
+    },
+    {
+      "id": "record",
+      "from": "grp",
+      "to": "sent",
+      "label": "simpan message_id",
+      "variant": "emphasis"
+    },
+    {
+      "id": "schedule",
+      "from": "sent",
+      "to": "tick",
+      "label": "antre cek ulang",
+      "variant": "emphasis"
+    },
+    {
+      "id": "due",
+      "from": "tick",
+      "to": "vgate",
+      "label": "verify ulang tiap 5 menit",
+      "variant": "emphasis"
+    },
+    {
+      "id": "still",
+      "from": "vgate",
+      "to": "tick",
+      "label": "masih valid",
+      "variant": "dashed",
+      "role": "branch"
+    },
+    {
+      "id": "dead",
+      "from": "vgate",
+      "to": "react",
+      "label": "sudah mati",
+      "variant": "emphasis"
+    },
+    {
+      "id": "uncertain",
+      "from": "vgate",
+      "to": "unv",
+      "label": "unverified",
+      "variant": "security",
+      "role": "error"
+    },
+    {
+      "id": "retrylater",
+      "from": "unv",
+      "to": "tick",
+      "label": "coba lagi nanti",
+      "variant": "dashed",
+      "role": "branch"
+    },
+    {
+      "id": "sendfail",
+      "from": "send",
+      "to": "pend",
+      "label": "WAHA gagal",
+      "variant": "security",
+      "role": "error"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Aturan Kirim",
+      "items": [
+        "Hanya link berstatus valid yang masuk grup",
+        "Satu pesan per link supaya react menempel tepat",
+        "Link sudah ada di sent.json tidak dikirim dobel"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Batas Waktu",
+      "items": [
+        "Cek ulang jalan tiap 300 detik per link",
+        "Entri lebih dari 7 hari dibuang dari state",
+        "Antrean pending dibuang setelah 30 menit"
+      ]
+    }
+  ]
+}
