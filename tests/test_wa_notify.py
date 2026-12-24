@@ -41,9 +41,7 @@ class SendFreshTests(unittest.TestCase):
             sent_calls.append(text)
             return f"msg-{len(sent_calls)}"
 
-        with patch.object(radar, "verify_code", return_value="valid"), patch.object(
-            wa, "send_text", fake_send
-        ):
+        with patch.object(wa, "send_text", fake_send):
             result = wa_notify.send_fresh(["AbCdEf1234", "QwErTy9876"], self.NOW)
         self.assertEqual(result, (["AbCdEf1234", "QwErTy9876"], []))
         self.assertEqual(len(sent_calls), 2)
@@ -63,9 +61,9 @@ class SendFreshTests(unittest.TestCase):
         def fake_send(text):
             raise wa.WahaError("down")
 
-        with patch.object(radar, "verify_code", return_value="valid"), patch.object(
-            wa, "send_text", fake_send
-        ), self.assertLogs("wa_notify", level="WARNING"):
+        with patch.object(wa, "send_text", fake_send), self.assertLogs(
+            "wa_notify", level="WARNING"
+        ):
             result = wa_notify.send_fresh(["AbCdEf1234"], self.NOW)
         self.assertEqual(result, ([], ["AbCdEf1234"]))
         self.assertEqual(wa_state.load(self.sent_path), {})
@@ -84,9 +82,9 @@ class SendFreshTests(unittest.TestCase):
         def fake_send(text):
             raise wa.WahaError("down")
 
-        with patch.object(radar, "verify_code", return_value="valid"), patch.object(
-            wa, "send_text", fake_send
-        ), self.assertLogs("wa_notify", level="WARNING"):
+        with patch.object(wa, "send_text", fake_send), self.assertLogs(
+            "wa_notify", level="WARNING"
+        ):
             wa_notify.send_fresh(["AbCdEf1234"], self.NOW)
         pending = wa_state.load(self.pending_path)
         self.assertEqual(pending["AbCdEf1234"]["found_at"], old)
@@ -105,13 +103,10 @@ class SendFreshTests(unittest.TestCase):
                 }
             },
         )
-        with patch.object(radar, "verify_code", return_value="valid") as verify, patch.object(
-            wa, "send_text"
-        ) as send:
+        with patch.object(wa, "send_text") as send:
             result = wa_notify.send_fresh(["AbCdEf1234"], self.NOW)
         self.assertEqual(result, ([], []))
         send.assert_not_called()
-        verify.assert_not_called()
         sent = wa_state.load(self.sent_path)
         self.assertEqual(sent["AbCdEf1234"]["message_id"], "old")
 
@@ -121,42 +116,26 @@ class SendFreshTests(unittest.TestCase):
             self.pending_path,
             {"AbCdEf1234": {"url": "u", "sources": [], "found_at": 1.0}},
         )
-        with patch.object(radar, "verify_code", return_value="valid"), patch.object(
-            wa, "send_text"
-        ) as send:
+        with patch.object(wa, "send_text") as send:
             wa_notify.send_fresh(["AbCdEf1234"], self.NOW)
         send.assert_not_called()
         self.assertEqual(wa_state.load(self.pending_path), {})
 
-    def test_invalid_and_unverified_not_sent(self):
-        statuses = {"AbCdEf1234": "invalid", "QwErTy9876": "unverified", "E8rPB6nmxA": "valid"}
-        with patch.object(
-            radar, "verify_code", side_effect=lambda code: statuses[code]
-        ), patch.object(wa, "send_text", return_value="m1") as send:
-            result = wa_notify.send_fresh(
-                ["AbCdEf1234", "QwErTy9876", "E8rPB6nmxA"], self.NOW
-            )
-        self.assertEqual(result, (["E8rPB6nmxA"], []))
-        send.assert_called_once()
-        self.assertEqual(set(wa_state.load(self.sent_path)), {"E8rPB6nmxA"})
-        self.assertEqual(wa_state.load(self.pending_path), {})
-
-    def test_verify_exception_treated_as_unverified(self):
+    def test_send_fresh_does_not_reverify_codes(self):
         def boom(code):
             raise RuntimeError("cloudflare")
 
-        with patch.object(radar, "verify_code", side_effect=boom), patch.object(
-            wa, "send_text"
-        ) as send, self.assertLogs("wa_notify", level="WARNING"):
-            result = wa_notify.send_fresh(["AbCdEf1234"], self.NOW)
-        self.assertEqual(result, ([], []))
-        send.assert_not_called()
-        self.assertEqual(wa_state.load(self.sent_path), {})
-
-    def test_duplicate_codes_sent_once(self):
-        with patch.object(radar, "verify_code", return_value="valid"), patch.object(
+        with patch.object(radar, "verify_code", side_effect=boom) as verify, patch.object(
             wa, "send_text", return_value="m1"
         ) as send:
+            result = wa_notify.send_fresh(["AbCdEf1234"], self.NOW)
+        self.assertEqual(result, (["AbCdEf1234"], []))
+        send.assert_called_once()
+        verify.assert_not_called()
+        self.assertEqual(wa_state.load(self.sent_path)["AbCdEf1234"]["message_id"], "m1")
+
+    def test_duplicate_codes_sent_once(self):
+        with patch.object(wa, "send_text", return_value="m1") as send:
             result = wa_notify.send_fresh(["AbCdEf1234", "AbCdEf1234"], self.NOW)
         self.assertEqual(result, (["AbCdEf1234"], []))
         send.assert_called_once()

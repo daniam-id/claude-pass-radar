@@ -13,8 +13,6 @@ logger = logging.getLogger(__name__)
 
 
 def send_fresh(codes: list[str], now: float) -> tuple[list[str], list[str]]:
-    import radar
-
     sent = wa_state.load(wa_state.SENT_PATH)
     pending = wa_state.load(wa_state.PENDING_PATH)
     chat_id = os.environ.get("WAHA_GROUP_ID", "").strip()
@@ -23,13 +21,6 @@ def send_fresh(codes: list[str], now: float) -> tuple[list[str], list[str]]:
     for code in codes:
         if code in sent:
             pending.pop(code, None)
-            continue
-        try:
-            status = radar.verify_code(code)
-        except Exception as exc:  # noqa: BLE001 - treat as unverified
-            logger.warning("wa_notify: verify failed for %s: %s", code, exc)
-            status = "unverified"
-        if status != "valid":
             continue
         text = wa_message.format_pass(code, now)
         try:
