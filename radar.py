@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Mapping
 
 import sources
+import wa_notify
 from extract import Item, clean_text, code_snippet, extract_codes
 
 DEFAULT_MAX_AGE_MINUTES = 30.0
@@ -418,35 +419,20 @@ def run_scan(args: argparse.Namespace) -> int:
 
     delivered = True
     if payload_findings:
-        token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
-        chats = _telegram_chats(env)
-        discord_url = env.get("DISCORD_WEBHOOK_URL", "").strip()
-        repo = env.get("GITHUB_REPOSITORY", "").strip()
-        gh_token = env.get("GITHUB_TOKEN", "").strip()
-        notified = False
-        try:
-            if token and chats:
-                for offset in range(0, len(fresh), 5):
-                    batch = fresh[offset : offset + 5]
-                    text = _telegram_message(batch, now)
-                    for chat in chats:
-                        send_telegram(token, chat, text)
-                print(f"[radar] sent {len(fresh)} findings to {len(chats)} Telegram chat(s)")
-                notified = True
-            if discord_url:
-                for offset in range(0, len(fresh), 10):
-                    send_discord(discord_url, fresh[offset : offset + 10], now)
-                print(f"[radar] sent {len(fresh)} findings to Discord webhook")
-                notified = True
-            if not notified:
-                if gh_token and repo and env.get("ISSUE_FALLBACK", "1") != "0":
-                    issue_url = create_github_issue(repo, gh_token, fresh, now)
-                    print(f"[radar] created GitHub issue: {issue_url}")
+        if env.get("WAHA_URL", "").strip():
+            valid_codes = [c["code"] for c in fresh if c.get("status") == "valid"]
+            if valid_codes:
+                try:
+                    sent, failed = wa_notify.send_fresh(valid_codes, now)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[radar] delivery failed: {exc}", file=sys.stderr)
+                    delivered = False
                 else:
-                    print("[radar] no notifier configured; findings printed to stdout/summary only")
-        except Exception as exc:  # noqa: BLE001
-            print(f"[radar] delivery failed: {exc}", file=sys.stderr)
-            delivered = False
+                    print(f"[radar] sent {len(sent)} link(s) to WhatsApp; {len(failed)} failed")
+                    if failed:
+                        delivered = False
+        else:
+            print("[radar] no notifier configured; findings printed to stdout/summary only")
 
     if delivered:
         seen_map = state.setdefault("seen", {})
