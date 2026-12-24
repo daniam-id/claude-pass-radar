@@ -81,6 +81,10 @@ def tick(now: float) -> None:
 
 
 def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     interval = float(os.environ.get("SCAN_INTERVAL_SECONDS") or 60)
     while True:
         try:

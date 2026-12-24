@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import logging
 import os
 import tempfile
 import unittest
@@ -208,7 +209,20 @@ class RunLoopTests(unittest.TestCase):
             self._tick(run_scan=boom)
         self.assertEqual(wa_state.load(self.loop_path), {})
 
+    def _isolate_root_logging(self):
+        root = logging.getLogger()
+        old_handlers = root.handlers[:]
+        old_level = root.level
+        root.handlers.clear()
+
+        def restore():
+            root.handlers[:] = old_handlers
+            root.setLevel(old_level)
+
+        self.addCleanup(restore)
+
     def test_main_catches_tick_exception_and_sleeps(self):
+        self._isolate_root_logging()
         calls = []
 
         def fake_tick(now):
@@ -228,6 +242,26 @@ class RunLoopTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         sleep.assert_called_once_with(60.0)
         self.assertIn("boom", err.getvalue())
+
+    def test_main_configures_logging_for_warnings(self):
+        self._isolate_root_logging()
+        err = io.StringIO()
+
+        def fake_tick(now):
+            logging.getLogger("run_loop").warning("boom")
+            raise KeyboardInterrupt
+
+        with patch.object(run_loop, "tick", fake_tick), patch.object(
+            run_loop.time, "sleep"
+        ), patch.dict(
+            os.environ, {"SCAN_INTERVAL_SECONDS": "60"}, clear=False
+        ), contextlib.redirect_stderr(err):
+            with self.assertRaises(KeyboardInterrupt):
+                run_loop.main()
+        output = err.getvalue()
+        self.assertIn("WARNING", output)
+        self.assertIn("run_loop: boom", output)
+        self.assertRegex(output, r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
 
     def test_tick_rechecks_and_saves_sent(self):
         wa_state.save(
