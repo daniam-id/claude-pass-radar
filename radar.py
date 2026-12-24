@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import html
 import json
 import os
 import sys
@@ -13,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Mapping
 
 import sources
+import wa_notify
 from extract import Item, clean_text, code_snippet, extract_codes
 
 DEFAULT_MAX_AGE_MINUTES = 30.0
@@ -144,11 +144,6 @@ def verify_code(code: str, timeout: float = 8.0) -> str:
 # Notifiers
 # --------------------------------------------------------------------------- #
 
-def _telegram_chats(env: Mapping[str, str]) -> list[str]:
-    raw = env.get("TELEGRAM_CHAT_IDS") or env.get("TELEGRAM_CHAT_ID") or ""
-    return [c.strip() for c in raw.replace(" ", ",").split(",") if c.strip()]
-
-
 def _status_label(status: str) -> str:
     return {
         "valid": "✅ valid (checked)",
@@ -167,109 +162,6 @@ def _findings_markdown(findings: list[dict[str, Any]], now: float) -> str:
             f"source: {', '.join(f['sources'])} — {age_min}m ago"
         )
     return "\n".join(lines)
-
-
-def _telegram_message(batch: list[dict[str, Any]], now: float) -> str:
-    blocks: list[str] = []
-    for f in batch:
-        link = f"https://claude.ai/referral/{f['code']}"
-        age_min = max(0, int((now - f["ts"]) // 60))
-        src = ", ".join(f["sources"][:3])
-        snippet = clean_text(f.get("snippet") or "")[:200]
-        lines = [
-            "🎁 <b>Claude guest pass found</b>",
-            f'<a href="{html.escape(link, quote=True)}">{html.escape(link)}</a>',
-            f"Status: {html.escape(_status_label(f.get('status', 'unverified')))}",
-            f"Source: {html.escape(src)}",
-            f"First seen: {age_min}m ago",
-        ]
-        if snippet:
-            lines.append(f"<i>{html.escape(snippet)}</i>")
-        blocks.append("\n".join(lines))
-    return "\n\n➖➖➖➖➖\n\n".join(blocks)
-
-
-def send_telegram(token: str, chat_id: str, text: str, timeout: float = 20.0) -> None:
-    payload = urllib.parse.urlencode(
-        {
-            "chat_id": chat_id,
-            "text": text,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": "true",
-        }
-    ).encode()
-    body = sources.http_get(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        method="POST",
-        data=payload,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        timeout=timeout,
-        retries=1,
-    )
-    data = json.loads(body.decode("utf-8", "replace"))
-    if not data.get("ok"):
-        raise RuntimeError(f"telegram error: {str(data)[:200]}")
-
-
-def _discord_embeds(batch: list[dict[str, Any]], now: float) -> list[dict[str, Any]]:
-    embeds: list[dict[str, Any]] = []
-    for f in batch:
-        link = f"https://claude.ai/referral/{f['code']}"
-        age_min = max(0, int((now - f["ts"]) // 60))
-        status = f.get("status", "unverified")
-        snippet = clean_text(f.get("snippet") or "")[:300]
-        color = 0x2ECC71 if status == "valid" else (0xE74C3C if status == "invalid" else 0xF39C12)
-        embeds.append(
-            {
-                "title": f"Claude guest pass — {_status_label(status)}",
-                "url": link,
-                "description": snippet or link,
-                "color": color,
-                "fields": [
-                    {"name": "Link", "value": f"[{f['code']}]({link})", "inline": False},
-                    {"name": "Source", "value": ", ".join(f["sources"][:4]) or "unknown", "inline": True},
-                    {"name": "First seen", "value": f"{age_min}m ago", "inline": True},
-                ],
-            }
-        )
-    return embeds
-
-
-def send_discord(webhook_url: str, batch: list[dict[str, Any]], now: float, timeout: float = 20.0) -> None:
-    payload = {
-        "username": "Claude Pass Radar",
-        "allowed_mentions": {"parse": []},
-        "embeds": _discord_embeds(batch, now),
-    }
-    sources.http_get(
-        webhook_url,
-        method="POST",
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
-        timeout=timeout,
-        retries=1,
-    )
-
-
-def create_github_issue(repo: str, token: str, findings: list[dict[str, Any]], now: float) -> str:
-    title = f"Claude guest pass links found ({len(findings)})"
-    body = "New fresh Claude guest-pass referral links were found:\n\n" + _findings_markdown(findings, now)
-    body += "\n\n_Redemption is first-come-first-served; check links quickly._"
-    payload = json.dumps({"title": title, "body": body}).encode()
-    resp = sources.http_get(
-        f"https://api.github.com/repos/{repo}/issues",
-        method="POST",
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "Content-Type": "application/json",
-        },
-        timeout=20,
-    )
-    data = json.loads(resp.decode("utf-8", "replace"))
-    return str(data.get("html_url") or "")
 
 
 def write_step_summary(markdown: str) -> None:
@@ -418,35 +310,20 @@ def run_scan(args: argparse.Namespace) -> int:
 
     delivered = True
     if payload_findings:
-        token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
-        chats = _telegram_chats(env)
-        discord_url = env.get("DISCORD_WEBHOOK_URL", "").strip()
-        repo = env.get("GITHUB_REPOSITORY", "").strip()
-        gh_token = env.get("GITHUB_TOKEN", "").strip()
-        notified = False
-        try:
-            if token and chats:
-                for offset in range(0, len(fresh), 5):
-                    batch = fresh[offset : offset + 5]
-                    text = _telegram_message(batch, now)
-                    for chat in chats:
-                        send_telegram(token, chat, text)
-                print(f"[radar] sent {len(fresh)} findings to {len(chats)} Telegram chat(s)")
-                notified = True
-            if discord_url:
-                for offset in range(0, len(fresh), 10):
-                    send_discord(discord_url, fresh[offset : offset + 10], now)
-                print(f"[radar] sent {len(fresh)} findings to Discord webhook")
-                notified = True
-            if not notified:
-                if gh_token and repo and env.get("ISSUE_FALLBACK", "1") != "0":
-                    issue_url = create_github_issue(repo, gh_token, fresh, now)
-                    print(f"[radar] created GitHub issue: {issue_url}")
+        if env.get("WAHA_URL", "").strip():
+            valid_codes = [c["code"] for c in fresh if c.get("status") == "valid"]
+            if valid_codes:
+                try:
+                    sent, failed = wa_notify.send_fresh(valid_codes, now)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[radar] delivery failed: {exc}", file=sys.stderr)
+                    delivered = False
                 else:
-                    print("[radar] no notifier configured; findings printed to stdout/summary only")
-        except Exception as exc:  # noqa: BLE001
-            print(f"[radar] delivery failed: {exc}", file=sys.stderr)
-            delivered = False
+                    print(f"[radar] sent {len(sent)} link(s) to WhatsApp; {len(failed)} failed")
+                    if failed:
+                        delivered = False
+        else:
+            print("[radar] no notifier configured; findings printed to stdout/summary only")
 
     if delivered:
         seen_map = state.setdefault("seen", {})
@@ -465,34 +342,6 @@ def run_scan(args: argparse.Namespace) -> int:
     return 0 if delivered else 1
 
 
-def run_test_notify() -> int:
-    env = os.environ
-    token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chats = _telegram_chats(env)
-    discord_url = env.get("DISCORD_WEBHOOK_URL", "").strip()
-    if not ((token and chats) or discord_url):
-        print("No notifier configured (set DISCORD_WEBHOOK_URL or TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID).")
-        return 1
-    now = time.time()
-    sample = [
-        {
-            "code": "TESTONLYNOTREAL",
-            "ts": now,
-            "sources": ["test"],
-            "status": "unverified",
-            "snippet": "Claude Pass Radar test notification.",
-        }
-    ]
-    if token and chats:
-        for chat in chats:
-            send_telegram(token, chat, _telegram_message(sample, now))
-        print(f"Test message sent to {len(chats)} Telegram chat(s).")
-    if discord_url:
-        send_discord(discord_url, sample, now)
-        print("Test message sent to Discord webhook.")
-    return 0
-
-
 def list_sources() -> int:
     for name, fn, override in sources.SOURCES:
         extra = f" (max_age override: {override}m)" if override else ""
@@ -507,13 +356,10 @@ def main(argv: list[str] | None = None) -> int:
     scan.add_argument("--dry-run", action="store_true", help="print findings without notifying or saving state")
     scan.add_argument("--max-age", type=float, help="freshness window in minutes")
     scan.add_argument("--only", help="comma-separated source names")
-    sub.add_parser("test-notify", help="send a Telegram test message")
     sub.add_parser("sources", help="list source names")
     args = parser.parse_args(argv)
     if args.cmd == "sources":
         return list_sources()
-    if args.cmd == "test-notify":
-        return run_test_notify()
     if args.cmd is None:
         args = argparse.Namespace(cmd="scan", dry_run=False, max_age=None, only=None)
     return run_scan(args)

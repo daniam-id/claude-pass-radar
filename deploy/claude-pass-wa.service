@@ -1,0 +1,15 @@
+[Unit]
+Description=Claude Pass Radar WhatsApp loop
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/claude-pass-radar
+EnvironmentFile=/opt/claude-pass-radar/.env
+ExecStart=/usr/bin/python3 run_loop.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

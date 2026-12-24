@@ -1,0 +1,14 @@
+services:
+  waha:
+    image: devlikeapro/waha:latest-2026.11.1
+    container_name: waha
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - waha_sessions:/app/.sessions
+    environment:
+      WHATSAPP_API_KEY: ${WAHA_API_KEY}
+
+volumes:
+  waha_sessions:

@@ -1,0 +1,324 @@
+"""Offline unit tests for the loop runner."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import logging
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import radar
+import run_loop
+import sources
+import wa
+import wa_recheck
+import wa_state
+
+
+class RunLoopTests(unittest.TestCase):
+    NOW = 1798100520.0
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.sent_path = os.path.join(self._tmp.name, "sent.json")
+        self.pending_path = os.path.join(self._tmp.name, "pending.json")
+        self.loop_path = os.path.join(self._tmp.name, "loop.json")
+        for p in (
+            patch.object(wa_state, "SENT_PATH", self.sent_path),
+            patch.object(wa_state, "PENDING_PATH", self.pending_path),
+            patch.object(run_loop, "LOOP_PATH", self.loop_path),
+            patch.dict(
+                os.environ,
+                {
+                    "WAHA_GROUP_ID": "123@g.us",
+                    "SLOW_SOURCE_INTERVAL_SECONDS": "300",
+                    "SCAN_INTERVAL_SECONDS": "60",
+                },
+                clear=False,
+            ),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _tick(self, now=None, run_scan=None, recheck=None):
+        now = self.NOW if now is None else now
+        run_scan = run_scan or (lambda args: 0)
+        recheck = recheck or (lambda now, sent: sent)
+        with patch.object(radar, "run_scan", side_effect=run_scan) as scan, patch.object(
+            wa_recheck, "recheck", side_effect=recheck
+        ) as rc:
+            run_loop.tick(now)
+        return scan, rc
+
+    def test_old_pending_entry_discarded(self):
+        wa_state.save(
+            self.pending_path,
+            {"OldCode123": {"url": "u", "sources": [], "found_at": self.NOW - 31 * 60}},
+        )
+        with patch.object(radar, "verify_code") as verify:
+            self._tick()
+        verify.assert_not_called()
+        self.assertEqual(wa_state.load(self.pending_path), {})
+
+    def test_pending_at_30_minutes_still_processed(self):
+        wa_state.save(
+            self.pending_path,
+            {"AbCdEf1234": {"url": "u", "sources": [], "found_at": self.NOW - 30 * 60}},
+        )
+        with patch.object(radar, "verify_code", return_value="valid"), patch.object(
+            wa, "send_text", return_value="m1"
+        ):
+            self._tick()
+        self.assertIn("AbCdEf1234", wa_state.load(self.sent_path))
+
+    def test_pending_valid_sent_and_moved_to_sent(self):
+        wa_state.save(
+            self.pending_path,
+            {
+                "AbCdEf1234": {
+                    "url": "https://claude.ai/referral/AbCdEf1234",
+                    "sources": ["hackernews"],
+                    "found_at": self.NOW - 60,
+                }
+            },
+        )
+        with patch.object(radar, "verify_code", return_value="valid") as verify, patch.object(
+            wa, "send_text", return_value="msg-42"
+        ) as send:
+            self._tick()
+        verify.assert_called_once_with("AbCdEf1234")
+        send.assert_called_once()
+        self.assertIn("https://claude.ai/referral/AbCdEf1234", send.call_args.args[0])
+        self.assertEqual(wa_state.load(self.pending_path), {})
+        sent = wa_state.load(self.sent_path)
+        self.assertEqual(sent["AbCdEf1234"]["message_id"], "msg-42")
+        self.assertEqual(sent["AbCdEf1234"]["chat_id"], "123@g.us")
+        self.assertEqual(sent["AbCdEf1234"]["sent_at"], self.NOW)
+        self.assertEqual(sent["AbCdEf1234"]["last_checked_at"], self.NOW)
+        self.assertFalse(sent["AbCdEf1234"]["reacted"])
+
+    def test_pending_send_failure_keeps_entry(self):
+        entry = {"url": "u", "sources": [], "found_at": self.NOW - 60}
+        wa_state.save(self.pending_path, {"AbCdEf1234": entry})
+        with patch.object(radar, "verify_code", return_value="valid"), patch.object(
+            wa, "send_text", side_effect=wa.WahaError("down")
+        ), self.assertLogs("run_loop", level="WARNING"):
+            self._tick()
+        self.assertEqual(wa_state.load(self.pending_path), {"AbCdEf1234": entry})
+        self.assertEqual(wa_state.load(self.sent_path), {})
+
+    def test_pending_invalid_removed_without_send(self):
+        wa_state.save(
+            self.pending_path,
+            {"AbCdEf1234": {"url": "u", "sources": [], "found_at": self.NOW - 60}},
+        )
+        with patch.object(radar, "verify_code", return_value="invalid"), patch.object(
+            wa, "send_text"
+        ) as send:
+            self._tick()
+        send.assert_not_called()
+        self.assertEqual(wa_state.load(self.pending_path), {})
+
+    def test_pending_unverified_kept_for_retry(self):
+        entry = {"url": "u", "sources": [], "found_at": self.NOW - 60}
+        wa_state.save(self.pending_path, {"AbCdEf1234": entry})
+        with patch.object(radar, "verify_code", return_value="unverified"), patch.object(
+            wa, "send_text"
+        ) as send:
+            self._tick()
+        send.assert_not_called()
+        self.assertEqual(wa_state.load(self.pending_path), {"AbCdEf1234": entry})
+        self.assertEqual(wa_state.load(self.sent_path), {})
+
+    def test_pending_verify_exception_kept_for_retry(self):
+        entry = {"url": "u", "sources": [], "found_at": self.NOW - 60}
+        wa_state.save(self.pending_path, {"AbCdEf1234": entry})
+        with patch.object(
+            radar, "verify_code", side_effect=RuntimeError("cloudflare")
+        ), patch.object(wa, "send_text") as send, self.assertLogs(
+            "run_loop", level="WARNING"
+        ):
+            self._tick()
+        send.assert_not_called()
+        self.assertEqual(wa_state.load(self.pending_path), {"AbCdEf1234": entry})
+        self.assertEqual(wa_state.load(self.sent_path), {})
+
+    def test_pending_unverified_retried_next_tick(self):
+        entry = {"url": "u", "sources": [], "found_at": self.NOW - 60}
+        wa_state.save(self.pending_path, {"AbCdEf1234": entry})
+        with patch.object(radar, "verify_code", return_value="unverified"), patch.object(
+            wa, "send_text"
+        ):
+            self._tick(self.NOW)
+        with patch.object(radar, "verify_code", return_value="valid"), patch.object(
+            wa, "send_text", return_value="m1"
+        ) as send:
+            self._tick(self.NOW + 60)
+        send.assert_called_once()
+        self.assertEqual(wa_state.load(self.pending_path), {})
+        self.assertIn("AbCdEf1234", wa_state.load(self.sent_path))
+
+    def test_pending_already_in_sent_removed_without_send(self):
+        wa_state.save(self.sent_path, {"AbCdEf1234": {"message_id": "old"}})
+        wa_state.save(
+            self.pending_path,
+            {"AbCdEf1234": {"url": "u", "sources": [], "found_at": self.NOW - 60}},
+        )
+        with patch.object(radar, "verify_code") as verify, patch.object(
+            wa, "send_text"
+        ) as send:
+            self._tick()
+        verify.assert_not_called()
+        send.assert_not_called()
+        self.assertEqual(wa_state.load(self.pending_path), {})
+        self.assertEqual(wa_state.load(self.sent_path), {"AbCdEf1234": {"message_id": "old"}})
+
+    def test_tick_calls_run_scan_once_with_all_sources_due(self):
+        scan, _ = self._tick()
+        scan.assert_called_once()
+        args = scan.call_args.args[0]
+        self.assertFalse(args.dry_run)
+        self.assertIsNone(args.max_age)
+        expected = {name for name, _fn, _override in sources.SOURCES}
+        self.assertEqual(set(args.only.split(",")), expected)
+        loop = wa_state.load(self.loop_path)
+        self.assertEqual(set(loop["last_run"]), expected)
+        self.assertTrue(all(v == self.NOW for v in loop["last_run"].values()))
+
+    def test_slow_sources_throttled_for_300_seconds(self):
+        self._tick(self.NOW)
+        scan, _ = self._tick(self.NOW + 60)
+        only = set(scan.call_args.args[0].only.split(","))
+        for slow in ("github", "weir", "reddit_oauth", "searx"):
+            self.assertNotIn(slow, only)
+        self.assertIn("hackernews", only)
+        scan3, _ = self._tick(self.NOW + 300)
+        only3 = set(scan3.call_args.args[0].only.split(","))
+        for slow in ("github", "weir", "reddit_oauth", "searx"):
+            self.assertIn(slow, only3)
+
+    def test_tick_propagates_run_scan_exception(self):
+        def boom(args):
+            raise RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            self._tick(run_scan=boom)
+        self.assertEqual(wa_state.load(self.loop_path), {})
+
+    def _isolate_root_logging(self):
+        root = logging.getLogger()
+        old_handlers = root.handlers[:]
+        old_level = root.level
+        root.handlers.clear()
+
+        def restore():
+            root.handlers[:] = old_handlers
+            root.setLevel(old_level)
+
+        self.addCleanup(restore)
+
+    def test_main_catches_tick_exception_and_sleeps(self):
+        self._isolate_root_logging()
+        calls = []
+
+        def fake_tick(now):
+            calls.append(now)
+            if len(calls) == 1:
+                raise RuntimeError("boom")
+            raise KeyboardInterrupt
+
+        err = io.StringIO()
+        with patch.object(run_loop, "tick", fake_tick), patch.object(
+            run_loop.time, "sleep"
+        ) as sleep, patch.dict(
+            os.environ, {"SCAN_INTERVAL_SECONDS": "60"}, clear=False
+        ), contextlib.redirect_stderr(err):
+            with self.assertRaises(KeyboardInterrupt):
+                run_loop.main()
+        self.assertEqual(len(calls), 2)
+        sleep.assert_called_once_with(60.0)
+        self.assertIn("boom", err.getvalue())
+
+    def test_main_configures_logging_for_warnings(self):
+        self._isolate_root_logging()
+        err = io.StringIO()
+
+        def fake_tick(now):
+            logging.getLogger("run_loop").warning("boom")
+            raise KeyboardInterrupt
+
+        with patch.object(run_loop, "tick", fake_tick), patch.object(
+            run_loop.time, "sleep"
+        ), patch.dict(
+            os.environ, {"SCAN_INTERVAL_SECONDS": "60"}, clear=False
+        ), contextlib.redirect_stderr(err):
+            with self.assertRaises(KeyboardInterrupt):
+                run_loop.main()
+        output = err.getvalue()
+        self.assertIn("WARNING", output)
+        self.assertIn("run_loop: boom", output)
+        self.assertRegex(output, r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
+
+    def test_tick_rechecks_and_saves_sent(self):
+        wa_state.save(
+            self.sent_path,
+            {
+                "AbCdEf1234": {
+                    "message_id": "m1",
+                    "sent_at": self.NOW - 1000,
+                    "last_checked_at": self.NOW - 300,
+                    "reacted": False,
+                }
+            },
+        )
+        seen = {}
+
+        def fake_recheck(now, sent):
+            seen["now"] = now
+            seen["codes"] = set(sent)
+            sent["AbCdEf1234"]["last_checked_at"] = now
+            return sent
+
+        self._tick(recheck=fake_recheck)
+        self.assertEqual(seen, {"now": self.NOW, "codes": {"AbCdEf1234"}})
+        self.assertEqual(
+            wa_state.load(self.sent_path)["AbCdEf1234"]["last_checked_at"], self.NOW
+        )
+
+    def test_tick_keeps_entries_added_by_run_scan(self):
+        def fake_run_scan(args):
+            sent = wa_state.load(self.sent_path)
+            sent["NewCode123"] = {
+                "message_id": "m-new",
+                "chat_id": "123@g.us",
+                "sent_at": self.NOW,
+                "last_checked_at": self.NOW,
+                "reacted": False,
+            }
+            wa_state.save(self.sent_path, sent)
+            return 0
+
+        self._tick(run_scan=fake_run_scan)
+        self.assertIn("NewCode123", wa_state.load(self.sent_path))
+
+    def test_pending_drained_before_run_scan(self):
+        wa_state.save(
+            self.pending_path,
+            {"OldCode123": {"url": "u", "sources": [], "found_at": self.NOW - 31 * 60}},
+        )
+        seen = {}
+
+        def fake_run_scan(args):
+            seen.update(wa_state.load(self.pending_path))
+            return 0
+
+        self._tick(run_scan=fake_run_scan)
+        self.assertEqual(seen, {})
+
+
+if __name__ == "__main__":
+    unittest.main()
