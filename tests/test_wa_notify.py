@@ -174,13 +174,7 @@ class RadarNotifierWiringTests(unittest.TestCase):
             radar, "write_step_summary"
         ), patch.object(
             radar.wa_notify, "send_fresh", return_value=send_result
-        ) as send_fresh, patch.object(
-            radar, "send_telegram", side_effect=AssertionError("telegram used")
-        ), patch.object(
-            radar, "send_discord", side_effect=AssertionError("discord used")
-        ), patch.object(
-            radar, "create_github_issue", side_effect=AssertionError("issue used")
-        ), patch.dict(
+        ) as send_fresh, patch.dict(
             os.environ, env, clear=True
         ):
             rc = radar.run_scan(args)
@@ -225,6 +219,13 @@ class RadarNotifierWiringTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         send_fresh.assert_not_called()
         self.assertIn("state", saved)
+
+    def test_test_notify_subcommand_removed(self):
+        with patch.dict(os.environ, {}, clear=True), contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            with self.assertRaises(SystemExit):
+                radar.main(["test-notify"])
 
     def test_no_valid_codes_does_not_call_send_fresh(self):
         rc, send_fresh, saved = self._run_scan(
