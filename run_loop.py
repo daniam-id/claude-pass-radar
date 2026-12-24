@@ -39,8 +39,10 @@ def tick(now: float) -> None:
         except Exception as exc:  # noqa: BLE001 - treat as unverified
             logger.warning("run_loop: verify failed for %s: %s", code, exc)
             status = "unverified"
-        if status != "valid":
+        if status == "invalid":
             del pending[code]
+            continue
+        if status != "valid":
             continue
         try:
             message_id = wa.send_text(wa_message.format_pass(code, now))

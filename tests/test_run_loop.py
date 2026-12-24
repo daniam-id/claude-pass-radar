@@ -115,12 +115,51 @@ class RunLoopTests(unittest.TestCase):
             self.pending_path,
             {"AbCdEf1234": {"url": "u", "sources": [], "found_at": self.NOW - 60}},
         )
-        with patch.object(radar, "verify_code", return_value="unverified"), patch.object(
+        with patch.object(radar, "verify_code", return_value="invalid"), patch.object(
             wa, "send_text"
         ) as send:
             self._tick()
         send.assert_not_called()
         self.assertEqual(wa_state.load(self.pending_path), {})
+
+    def test_pending_unverified_kept_for_retry(self):
+        entry = {"url": "u", "sources": [], "found_at": self.NOW - 60}
+        wa_state.save(self.pending_path, {"AbCdEf1234": entry})
+        with patch.object(radar, "verify_code", return_value="unverified"), patch.object(
+            wa, "send_text"
+        ) as send:
+            self._tick()
+        send.assert_not_called()
+        self.assertEqual(wa_state.load(self.pending_path), {"AbCdEf1234": entry})
+        self.assertEqual(wa_state.load(self.sent_path), {})
+
+    def test_pending_verify_exception_kept_for_retry(self):
+        entry = {"url": "u", "sources": [], "found_at": self.NOW - 60}
+        wa_state.save(self.pending_path, {"AbCdEf1234": entry})
+        with patch.object(
+            radar, "verify_code", side_effect=RuntimeError("cloudflare")
+        ), patch.object(wa, "send_text") as send, self.assertLogs(
+            "run_loop", level="WARNING"
+        ):
+            self._tick()
+        send.assert_not_called()
+        self.assertEqual(wa_state.load(self.pending_path), {"AbCdEf1234": entry})
+        self.assertEqual(wa_state.load(self.sent_path), {})
+
+    def test_pending_unverified_retried_next_tick(self):
+        entry = {"url": "u", "sources": [], "found_at": self.NOW - 60}
+        wa_state.save(self.pending_path, {"AbCdEf1234": entry})
+        with patch.object(radar, "verify_code", return_value="unverified"), patch.object(
+            wa, "send_text"
+        ):
+            self._tick(self.NOW)
+        with patch.object(radar, "verify_code", return_value="valid"), patch.object(
+            wa, "send_text", return_value="m1"
+        ) as send:
+            self._tick(self.NOW + 60)
+        send.assert_called_once()
+        self.assertEqual(wa_state.load(self.pending_path), {})
+        self.assertIn("AbCdEf1234", wa_state.load(self.sent_path))
 
     def test_pending_already_in_sent_removed_without_send(self):
         wa_state.save(self.sent_path, {"AbCdEf1234": {"message_id": "old"}})
