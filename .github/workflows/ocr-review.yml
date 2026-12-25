@@ -128,6 +128,6 @@ jobs:
           incremental: 'true'
           incremental_overlap_mode: 'inclusive_iou'
           incremental_overlap_threshold: '0.5'
-          # FlyRouter's free model allows only 1 concurrent request; OCR's
-          # default is 8 parallel sub-agents, which triggers HTTP 429.
-          review_concurrency: '1'
+          # Sekai Gateway's free model bansos/deepseek-v4.1-flash-1214 handles parallel requests;
+          # 4 sub-agents keeps bursts modest given occasional "model is busy" / bansos_upstream_unavailable errors (OCR retries with backoff).
+          review_concurrency: '4'
