@@ -128,3 +128,6 @@ jobs:
           incremental: 'true'
           incremental_overlap_mode: 'inclusive_iou'
           incremental_overlap_threshold: '0.5'
+          # FlyRouter's free model allows only 1 concurrent request; OCR's
+          # default is 8 parallel sub-agents, which triggers HTTP 429.
+          review_concurrency: '1'
