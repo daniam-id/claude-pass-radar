@@ -69,7 +69,7 @@ permissions:
 jobs:
   code-review:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     # Run on PR events, or on human-authored comments starting with trigger
     # keywords. Bot comments are excluded as a safety net: GITHUB_TOKEN already
     # suppresses events from bot-posted comments, but a PAT/App token would not.
@@ -121,6 +121,9 @@ jobs:
           # {"thinking": {"type": "disabled"}} extra body with HTTP 400
           # (Unknown name "thinking"), so send no extra body.
           llm_extra_body: '{}'
+          # A stalled request retries 6x180s = 18 min, fitting inside the
+          # 45-min job timeout so OCR can emit a partial/complete result.
+          llm_timeout: '180'
           # For issue_comment triggers, pass the resolved refs; for
           # pull_request_target the action resolves them from the event.
           base_ref: ${{ steps.pr-context.outputs.base_ref }}
@@ -131,3 +134,5 @@ jobs:
           # Sekai Gateway's free model bansos/deepseek-v4.1-flash-1214 handles parallel requests;
           # 4 sub-agents keeps bursts modest given occasional "model is busy" / bansos_upstream_unavailable errors (OCR retries with backoff).
           review_concurrency: '4'
+          # Stream [ocr] progress lines to the workflow log.
+          stream_progress: 'true'
