@@ -1,0 +1,674 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude Pass Drop — Monitor</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f3ee;
+    --surface: #fffdf9;
+    --surface-2: #f0ebe3;
+    --border: #e0d8cc;
+    --text: #221d17;
+    --muted: #6f6558;
+    --accent: #a8492a;
+    --ok: #256b41;
+    --ok-soft: #e1f0e6;
+    --bad: #a83226;
+    --bad-soft: #f7e1dd;
+    --warn: #855a0c;
+    --warn-soft: #f6ecd4;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --radius: 10px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16130f;
+      --surface: #1f1b16;
+      --surface-2: #28231c;
+      --border: #383128;
+      --text: #f2ece2;
+      --muted: #a89d8e;
+      --accent: #e89672;
+      --ok: #7ad19a;
+      --ok-soft: #1e3327;
+      --bad: #f28a7a;
+      --bad-soft: #3a211d;
+      --warn: #e6b45e;
+      --warn-soft: #352b18;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 15px;
+    line-height: 1.45;
+  }
+  a { color: var(--accent); }
+  a:focus-visible, pre:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .top {
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: 28px 20px 8px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 12px 24px;
+    flex-wrap: wrap;
+  }
+  h1 {
+    margin: 0;
+    font-size: 1.45rem;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+  }
+  h1 .sep { color: var(--muted); font-weight: 400; }
+  .sub {
+    margin: 4px 0 0;
+    color: var(--muted);
+    font-size: 0.85rem;
+  }
+  .refresh {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--muted);
+    font-size: 0.8rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex: none;
+  }
+  .dot.ok { background: var(--ok); }
+  .dot.bad { background: var(--bad); }
+  .dot.warn { background: var(--warn); }
+  .dot.idle { background: var(--muted); }
+  main {
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: 12px 20px 48px;
+    display: grid;
+    gap: 18px;
+  }
+  .banner {
+    background: var(--bad-soft);
+    color: var(--bad);
+    border-left: 3px solid var(--bad);
+    border-radius: 8px;
+    padding: 10px 14px;
+    font-size: 0.86rem;
+    overflow-wrap: anywhere;
+  }
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 14px;
+  }
+  .card, .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+    min-width: 0;
+  }
+  .card-label {
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .card-value {
+    margin-top: 6px;
+    font-size: 1.3rem;
+    font-weight: 650;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .card-sub {
+    margin-top: 6px;
+    font-size: 0.8rem;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px 14px;
+    margin-top: 10px;
+  }
+  .stat .n {
+    font-size: 1.3rem;
+    font-weight: 650;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.2;
+  }
+  .stat .l {
+    font-size: 0.72rem;
+    color: var(--muted);
+  }
+  .stat.ok .n { color: var(--ok); }
+  .stat.bad .n { color: var(--bad); }
+  .stat.warn .n { color: var(--warn); }
+  .panel-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 10px;
+  }
+  h2 {
+    margin: 0;
+    font-size: 0.95rem;
+    font-weight: 650;
+  }
+  .hint {
+    font-size: 0.78rem;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .table-wrap { overflow-x: auto; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.86rem;
+  }
+  th {
+    text-align: left;
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    font-weight: 600;
+    padding: 6px 12px 6px 0;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  td {
+    padding: 8px 12px 8px 0;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  td.nowrap { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  td a {
+    font-family: var(--mono);
+    font-size: 0.82rem;
+    text-decoration: none;
+  }
+  td a:hover { text-decoration: underline; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .badge.ok { background: var(--ok-soft); color: var(--ok); }
+  .badge.bad { background: var(--bad-soft); color: var(--bad); }
+  .badge.warn { background: var(--warn-soft); color: var(--warn); }
+  .mid {
+    font-family: var(--mono);
+    font-size: 0.76rem;
+    color: var(--muted);
+    max-width: 240px;
+    display: inline-block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: bottom;
+  }
+  .empty {
+    margin: 4px 0 0;
+    color: var(--muted);
+    font-size: 0.86rem;
+  }
+  .sources {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+    gap: 0 20px;
+  }
+  .source {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 0.84rem;
+  }
+  .source-name {
+    font-family: var(--mono);
+    font-size: 0.79rem;
+  }
+  .source-meta {
+    color: var(--muted);
+    font-size: 0.76rem;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  .logs {
+    margin: 0;
+    padding: 12px 14px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-family: var(--mono);
+    font-size: 0.75rem;
+    line-height: 1.55;
+    color: var(--text);
+    max-height: 420px;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  @media (max-width: 600px) {
+    .top { padding: 20px 14px 4px; }
+    main { padding: 10px 14px 36px; }
+    .card, .panel { padding: 14px; }
+  }
+</style>
+</head>
+<body>
+<header class="top">
+  <div>
+    <h1>Claude Pass Drop <span class="sep">—</span> Monitor</h1>
+    <p class="sub">Radar link Claude guest-pass ke grup WhatsApp</p>
+  </div>
+  <div class="refresh" role="status" aria-live="polite">
+    <span class="dot idle" id="refresh-dot" aria-hidden="true"></span>
+    <span id="refresh-text">memuat…</span>
+  </div>
+</header>
+<main>
+  <div class="banner" id="error" hidden></div>
+
+  <section class="cards" aria-label="Ringkasan status">
+    <article class="card" id="card-service">
+      <div class="card-label">Service loop</div>
+      <div class="card-value">—</div>
+      <div class="card-sub"></div>
+    </article>
+    <article class="card" id="card-waha">
+      <div class="card-label">Sesi WAHA</div>
+      <div class="card-value">—</div>
+      <div class="card-sub"></div>
+    </article>
+    <article class="card" id="card-scan">
+      <div class="card-label">Scan terakhir</div>
+      <div class="card-value">—</div>
+      <div class="card-sub"></div>
+    </article>
+    <article class="card" id="card-counts">
+      <div class="card-label">Link</div>
+      <div class="stats" id="counts"></div>
+    </article>
+  </section>
+
+  <section class="panel" id="sec-sent">
+    <div class="panel-head">
+      <h2>Link terkirim</h2>
+      <span class="hint" id="sent-hint"></span>
+    </div>
+    <div class="table-wrap" id="sent-table">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Kode</th>
+            <th scope="col">Dikirim (WIB)</th>
+            <th scope="col">Cek terakhir (WIB)</th>
+            <th scope="col">Status</th>
+            <th scope="col">Message ID</th>
+          </tr>
+        </thead>
+        <tbody id="sent-body"></tbody>
+      </table>
+    </div>
+    <p class="empty" id="sent-empty">Belum ada link terkirim.</p>
+  </section>
+
+  <section class="panel" id="sec-pending" hidden>
+    <div class="panel-head">
+      <h2>Antrean pending</h2>
+      <span class="hint" id="pending-hint"></span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Kode</th>
+            <th scope="col">Sumber</th>
+            <th scope="col">Ditemukan (WIB)</th>
+            <th scope="col">Umur</th>
+          </tr>
+        </thead>
+        <tbody id="pending-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel" id="sec-sources">
+    <div class="panel-head">
+      <h2>Sumber</h2>
+      <span class="hint">jadwal scan per sumber</span>
+    </div>
+    <div class="sources" id="sources-grid"></div>
+  </section>
+
+  <section class="panel" id="sec-logs">
+    <div class="panel-head">
+      <h2>Log terbaru</h2>
+      <span class="hint">journalctl -u claude-pass-wa · 40 baris</span>
+    </div>
+    <pre class="logs" id="logs" tabindex="0" aria-label="Log terbaru">Memuat…</pre>
+  </section>
+</main>
+<script>
+(function () {
+  "use strict";
+
+  var REFRESH_MS = 10000;
+  var WIB = "Asia/Jakarta";
+  var fmtClock = new Intl.DateTimeFormat("id-ID", { timeZone: WIB, hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+  var fmtShort = new Intl.DateTimeFormat("id-ID", { timeZone: WIB, day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  var fmtFull = new Intl.DateTimeFormat("id-ID", { timeZone: WIB, day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+
+  var healthy = false;
+  var lastOk = null;
+  var nextRefreshAt = 0;
+
+  function $(id) { return document.getElementById(id); }
+
+  function el(tag, attrs) {
+    var node = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (key) {
+        var value = attrs[key];
+        if (value === null || value === undefined || value === false) return;
+        if (key === "class") node.className = value;
+        else if (key === "text") node.textContent = value;
+        else node.setAttribute(key, value === true ? "" : String(value));
+      });
+    }
+    for (var i = 2; i < arguments.length; i++) {
+      var child = arguments[i];
+      if (child === null || child === undefined || child === false) continue;
+      node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+    }
+    return node;
+  }
+
+  function toEpoch(value) {
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+    if (typeof value === "string") {
+      var ms = Date.parse(value);
+      if (Number.isFinite(ms)) return ms / 1000;
+    }
+    return null;
+  }
+
+  function fmtWib(value, style) {
+    var sec = toEpoch(value);
+    if (sec === null) return "—";
+    var fmt = style === "clock" ? fmtClock : style === "full" ? fmtFull : fmtShort;
+    return fmt.format(new Date(sec * 1000));
+  }
+
+  function rel(seconds) {
+    if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return "—";
+    var s = Math.max(0, Math.round(seconds));
+    if (s < 5) return "baru saja";
+    if (s < 60) return s + " detik lalu";
+    var m = Math.floor(s / 60);
+    if (m < 60) return m + " menit lalu";
+    var j = Math.floor(m / 60);
+    if (j < 24) return j + " jam lalu";
+    return Math.floor(j / 24) + " hari lalu";
+  }
+
+  function fmtUptime(seconds) {
+    if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return "—";
+    var s = Math.max(0, Math.floor(seconds));
+    var d = Math.floor(s / 86400);
+    var h = Math.floor((s % 86400) / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    var sec = s % 60;
+    if (d > 0) return d + " hari " + h + " jam";
+    if (h > 0) return h + " jam " + m + " mnt";
+    if (m > 0) return m + " mnt " + sec + " dtk";
+    return sec + " dtk";
+  }
+
+  function fmtAge(seconds) {
+    if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return "—";
+    var s = Math.max(0, Math.floor(seconds));
+    if (s < 60) return s + " dtk";
+    return Math.floor(s / 60) + " mnt";
+  }
+
+  function referralUrl(code) {
+    return "https://claude.ai/referral/" + encodeURIComponent(String(code));
+  }
+
+  function fillCard(id, valueChildren, subText) {
+    var card = $(id);
+    card.querySelector(".card-value").replaceChildren.apply(card.querySelector(".card-value"), valueChildren);
+    card.querySelector(".card-sub").textContent = subText || "";
+  }
+
+  function renderService(svc) {
+    var active = Boolean(svc && svc.active);
+    var state = (svc && svc.state) || "unknown";
+    var dotClass = active ? "ok" : state === "unknown" ? "idle" : "bad";
+    var label = active ? "Aktif" : state === "unknown" ? "Tidak diketahui" : "Berhenti";
+    var sub;
+    if (active) {
+      var parts = ["uptime " + fmtUptime(svc.uptime_seconds)];
+      if (svc.pid) parts.push("PID " + svc.pid);
+      sub = parts.join(" · ");
+    } else {
+      sub = svc && svc.sub_state ? "state " + state + "/" + svc.sub_state : "state " + state;
+    }
+    fillCard("card-service", [
+      el("span", { class: "dot " + dotClass, "aria-hidden": "true" }),
+      label
+    ], sub);
+  }
+
+  function renderWaha(waha) {
+    var status = (waha && waha.status) || "unknown";
+    var cls = status === "WORKING" ? "ok" : (status === "unreachable" || status === "FAILED" || status === "STOPPED") ? "bad" : "warn";
+    var me = waha && waha.me;
+    var sub = "";
+    if (me && typeof me === "object") {
+      sub = [me.pushName, me.id].filter(Boolean).join(" · ");
+    }
+    if (!sub && waha && waha.error) sub = String(waha.error);
+    fillCard("card-waha", [
+      el("span", { class: "dot " + cls, "aria-hidden": "true" }),
+      status
+    ], sub || "—");
+  }
+
+  function renderScan(scan, now) {
+    if (!scan || !scan.scanned_at) {
+      fillCard("card-scan", ["Belum ada"], "out/findings.json belum ada");
+      return;
+    }
+    var epoch = toEpoch(scan.scanned_at);
+    var age = epoch === null ? null : now - epoch;
+    var sources = scan.sources && typeof scan.sources === "object" ? scan.sources : {};
+    var names = Object.keys(sources);
+    var errors = names.filter(function (name) { return sources[name] && sources[name].error; }).length;
+    var parts = [];
+    if (epoch !== null) parts.push(fmtWib(epoch, "short") + " WIB");
+    if (names.length) parts.push(names.length + " sumber");
+    if (errors) parts.push(errors + " error");
+    fillCard("card-scan", [rel(age)], parts.join(" · "));
+  }
+
+  function renderCounts(counts) {
+    var c = counts || {};
+    var stats = [
+      ["Terkirim", c.total || 0, ""],
+      ["Hidup", c.alive || 0, "ok"],
+      ["Mati 🔴", c.dead || 0, "bad"],
+      ["Pending", c.pending || 0, "warn"]
+    ];
+    $("counts").replaceChildren.apply($("counts"), stats.map(function (item) {
+      return el("div", { class: "stat " + item[2] },
+        el("div", { class: "n", text: String(item[1]) }),
+        el("div", { class: "l", text: item[0] })
+      );
+    }));
+  }
+
+  function renderSent(sent, seenCount) {
+    var rows = Array.isArray(sent) ? sent : [];
+    var body = $("sent-body");
+    body.replaceChildren.apply(body, rows.map(function (item) {
+      var dead = Boolean(item.reacted) || (item.died_at !== null && item.died_at !== undefined);
+      var badge;
+      if (dead) {
+        var title = item.died_at ? "mati sejak " + fmtWib(item.died_at, "full") + " WIB" : "sudah di-react 🔴";
+        badge = el("span", { class: "badge bad", title: title, text: "🔴 mati" });
+      } else if (!item.last_checked_at) {
+        badge = el("span", { class: "badge warn", text: "⏳ menunggu cek" });
+      } else {
+        badge = el("span", { class: "badge ok", text: "🟢 aktif" });
+      }
+      var mid = item.message_id ? String(item.message_id) : "—";
+      return el("tr", null,
+        el("td", null, el("a", { href: referralUrl(item.code), target: "_blank", rel: "noopener noreferrer", text: item.code })),
+        el("td", { class: "nowrap", text: fmtWib(item.sent_at, "short") }),
+        el("td", { class: "nowrap", text: fmtWib(item.last_checked_at, "short") }),
+        el("td", null, badge),
+        el("td", null, el("code", { class: "mid", title: mid, text: mid }))
+      );
+    }));
+    $("sent-empty").hidden = rows.length > 0;
+    $("sent-table").hidden = rows.length === 0;
+    var hint = rows.length ? rows.length + " link" : "";
+    if (typeof seenCount === "number") hint += (hint ? " · " : "") + seenCount + " kode terlihat";
+    $("sent-hint").textContent = hint;
+  }
+
+  function renderPending(pending) {
+    var rows = Array.isArray(pending) ? pending : [];
+    $("sec-pending").hidden = rows.length === 0;
+    var body = $("pending-body");
+    body.replaceChildren.apply(body, rows.map(function (item) {
+      var srcs = Array.isArray(item.sources) ? item.sources.join(", ") : "";
+      return el("tr", null,
+        el("td", null, el("a", { href: referralUrl(item.code), target: "_blank", rel: "noopener noreferrer", text: item.code })),
+        el("td", { text: srcs || "—" }),
+        el("td", { class: "nowrap", text: fmtWib(item.found_at, "short") }),
+        el("td", { class: "nowrap", text: fmtAge(item.age_seconds) })
+      );
+    }));
+    $("pending-hint").textContent = rows.length ? rows.length + " antrean" : "";
+  }
+
+  function renderSources(loop, now) {
+    var due = (loop && loop.due_in) || {};
+    var lastRun = (loop && loop.last_run) || {};
+    var names = Object.keys(due);
+    var grid = $("sources-grid");
+    if (!names.length) {
+      grid.replaceChildren(el("p", { class: "empty", text: "Belum ada data sumber." }));
+      return;
+    }
+    grid.replaceChildren.apply(grid, names.map(function (name) {
+      var last = lastRun[name];
+      var lastText = typeof last === "number" && last > 0 ? rel(now - last) : "belum pernah";
+      var d = due[name];
+      var dueText = typeof d === "number" && d > 0 ? "due dalam " + Math.round(d) + " detik" : "due sekarang";
+      return el("div", { class: "source" },
+        el("span", { class: "source-name", text: name }),
+        el("span", { class: "source-meta", text: lastText + " · " + dueText })
+      );
+    }));
+  }
+
+  function renderLogs(logs) {
+    var pre = $("logs");
+    var lines = Array.isArray(logs) ? logs : [];
+    var stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
+    pre.textContent = lines.length ? lines.join("\n") : "Tidak ada log.";
+    if (stick) pre.scrollTop = pre.scrollHeight;
+  }
+
+  function render(data) {
+    var now = typeof data.now === "number" ? data.now : Date.now() / 1000;
+    renderService(data.service || {});
+    renderWaha(data.waha || {});
+    renderScan(data.last_scan, now);
+    renderCounts(data.counts || {});
+    renderSent(data.sent || [], typeof data.seen_count === "number" ? data.seen_count : null);
+    renderPending(data.pending || []);
+    renderSources(data.loop || {}, now);
+    renderLogs(data.logs || []);
+  }
+
+  function updateRefreshText() {
+    var text = $("refresh-text");
+    var dot = $("refresh-dot");
+    if (healthy) {
+      dot.className = "dot ok";
+      var left = Math.max(0, Math.ceil((nextRefreshAt - Date.now()) / 1000));
+      text.textContent = "terakhir update " + fmtWib(lastOk, "clock") + " WIB · auto-refresh " + left + " dtk";
+    } else {
+      dot.className = "dot bad";
+      text.textContent = "gagal memuat · coba lagi otomatis";
+    }
+  }
+
+  function refresh() {
+    nextRefreshAt = Date.now() + REFRESH_MS;
+    fetch("/api/status", { cache: "no-store" })
+      .then(function (res) {
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return res.json();
+      })
+      .then(function (data) {
+        render(data);
+        lastOk = typeof data.now === "number" ? data.now : Date.now() / 1000;
+        healthy = true;
+        $("error").hidden = true;
+        updateRefreshText();
+      })
+      .catch(function (err) {
+        healthy = false;
+        var msg = err && err.message ? err.message : String(err);
+        $("error").textContent = "Gagal memuat status: " + msg;
+        $("error").hidden = false;
+        updateRefreshText();
+      });
+  }
+
+  refresh();
+  setInterval(refresh, REFRESH_MS);
+  setInterval(function () { if (healthy) updateRefreshText(); }, 1000);
+})();
+</script>
+</body>
+</html>
