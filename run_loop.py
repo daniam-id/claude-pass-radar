@@ -63,10 +63,16 @@ def tick(now: float) -> None:
     loop_state = wa_state.load(LOOP_PATH)
     last_run = loop_state.get("last_run") or {}
     slow_interval = float(os.environ.get("SLOW_SOURCE_INTERVAL_SECONDS") or 300)
+    disabled = {
+        name.strip()
+        for name in os.environ.get("DISABLED_SOURCES", "").split(",")
+        if name.strip()
+    }
     due = [
         name
         for name, _fn, _override in sources.SOURCES
-        if name not in SLOW_SOURCES or now - float(last_run.get(name) or 0) >= slow_interval
+        if name not in disabled
+        and (name not in SLOW_SOURCES or now - float(last_run.get(name) or 0) >= slow_interval)
     ]
     if due:
         radar.run_scan(argparse.Namespace(dry_run=False, only=",".join(due), max_age=None))
