@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import glob
+import html
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -115,6 +120,108 @@ def aggregate_items(
 # Optional link verification
 # --------------------------------------------------------------------------- #
 
+BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+BROWSER_TIMEOUT = 30.0
+OBSCURA_PATHS = ("~/.local/bin/obscura", "/opt/obscura/obscura", "~/.capy/work/obscura/obscura")
+CHROME_NAMES = ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome")
+CHROME_PATHS = (
+    "~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome",
+    "~/.cache/ms-playwright/chromium-*/chrome-linux/chrome",
+)
+
+
+def _parse_status(text: str) -> str | None:
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if data is None:
+        return "invalid"
+    if isinstance(data, dict):
+        valid = data.get("is_valid")
+        if valid is True:
+            return "valid"
+        if valid is False:
+            return "invalid"
+    return None
+
+
+def _find_obscura() -> str | None:
+    env_bin = os.environ.get("OBSCURA_BIN", "").strip()
+    if env_bin:
+        return env_bin
+    found = shutil.which("obscura")
+    if found:
+        return found
+    for candidate in OBSCURA_PATHS:
+        path = os.path.expanduser(candidate)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def _find_chromium() -> str | None:
+    env_bin = os.environ.get("CHROME_BIN", "").strip()
+    if env_bin:
+        return env_bin
+    for name in CHROME_NAMES:
+        found = shutil.which(name)
+        if found:
+            return found
+    for pattern in CHROME_PATHS:
+        matches = sorted(glob.glob(os.path.expanduser(pattern)), reverse=True)
+        if matches:
+            return matches[0]
+    return None
+
+
+def _verify_with_obscura(url: str) -> str | None:
+    binary = _find_obscura()
+    if not binary:
+        return None
+    try:
+        # --stealth gets stuck on Cloudflare's "Just a moment..." page.
+        proc = subprocess.run(
+            [binary, "fetch", url, "--dump", "original"],
+            capture_output=True,
+            text=True,
+            timeout=BROWSER_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return _parse_status(proc.stdout)
+
+
+def _verify_with_chromium(url: str) -> str | None:
+    binary = _find_chromium()
+    if not binary:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                binary,
+                "--headless=new",
+                "--no-sandbox",
+                "--disable-gpu",
+                f"--user-agent={BROWSER_UA}",
+                "--dump-dom",
+                url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=BROWSER_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    match = re.search(r"<pre[^>]*>(.*?)</pre>", proc.stdout, re.S)
+    body = html.unescape(match.group(1)) if match else proc.stdout
+    return _parse_status(body)
+
+
 def verify_code(code: str, timeout: float = 8.0) -> str:
     """Best-effort check via Anthropic's public referral status endpoint."""
     url = f"https://claude.ai/api/referral/code/{urllib.parse.quote(code)}"
@@ -125,18 +232,20 @@ def verify_code(code: str, timeout: float = 8.0) -> str:
             headers={
                 "Accept": "application/json",
                 "Referer": "https://claude.ai/",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "User-Agent": BROWSER_UA,
             },
         )
-        data = json.loads(body.decode("utf-8", "replace"))
-        if isinstance(data, dict):
-            valid = data.get("is_valid")
-            if valid is True:
-                return "valid"
-            if valid is False:
-                return "invalid"
-    except Exception:  # noqa: BLE001 - Cloudflare/404/etc. => unverified
+        status = _parse_status(body.decode("utf-8", "replace"))
+        if status:
+            return status
+    except Exception:  # noqa: BLE001 - Cloudflare/404/etc. => try browser fallbacks
+        pass
+    if os.environ.get("VERIFY_BROWSER", "1") == "0":
         return "unverified"
+    for fallback in (_verify_with_obscura, _verify_with_chromium):
+        status = fallback(url)
+        if status:
+            return status
     return "unverified"
 
 

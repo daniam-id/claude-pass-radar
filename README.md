@@ -123,6 +123,28 @@ Opsional, aktifkan basic auth dengan `MONITOR_USER` dan `MONITOR_PASSWORD` di
 `.env`. Jangan pernah mengekspos monitor ke publik tanpa auth: halaman
 menampilkan link referral dan log service.
 
+## Verifikasi link (Cloudflare)
+
+`radar.verify_code` mencoba endpoint referral lewat HTTP biasa dulu. Kalau
+kena challenge Cloudflare atau error, ia mencoba browser headless:
+
+1. **Obscura** (`OBSCURA_BIN`, lalu `obscura` di `PATH`,
+   `~/.local/bin/obscura`, `/opt/obscura/obscura`,
+   `~/.capy/work/obscura/obscura`). Dijalankan sebagai
+   `obscura fetch <url> --dump original` (timeout 30 detik). Jangan pakai
+   `--stealth`: dengan flag itu Obscura macet di halaman "Just a moment...".
+2. **Chromium** (`CHROME_BIN`, lalu `chromium`/`google-chrome` di `PATH`,
+   atau cache Playwright `~/.cache/ms-playwright/chromium-*/...`). Dijalankan
+   dengan `--headless=new --dump-dom`.
+
+Respons JSON `null` (kode tidak ada) dianggap `invalid`. Kalau kedua browser
+tidak ada atau gagal, hasilnya `unverified`. Set `VERIFY_BROWSER=0` untuk
+mematikan kedua fallback browser.
+
+Di atlantic, pasang binary Obscura v0.2.9
+(`obscura-x86_64-linux-stealth.tar.gz`) ke `~/.local/bin/obscura`;
+`obscura-worker` tidak diperlukan untuk `fetch`.
+
 ## Verifikasi manual
 
 Kirim satu pesan uji ke grup:
