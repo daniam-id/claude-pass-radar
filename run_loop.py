@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import os
 import sys
 import time
@@ -20,6 +21,23 @@ logger = logging.getLogger(__name__)
 LOOP_PATH = "state/loop.json"
 SLOW_SOURCES = {"github", "weir", "reddit_oauth", "searx"}
 PENDING_MAX_AGE_SECONDS = 30 * 60
+
+
+def _source_intervals() -> dict[str, float]:
+    known = {name for name, _fn, _override in sources.SOURCES}
+    overrides: dict[str, float] = {}
+    for entry in os.environ.get("SOURCE_INTERVAL_SECONDS", "").split(","):
+        name, sep, value = entry.partition("=")
+        name = name.strip()
+        if not sep or name not in known:
+            continue
+        try:
+            seconds = float(value.strip())
+        except ValueError:
+            continue
+        if math.isfinite(seconds) and seconds > 0:
+            overrides[name] = seconds
+    return overrides
 
 
 def tick(now: float) -> None:
@@ -68,12 +86,17 @@ def tick(now: float) -> None:
         for name in os.environ.get("DISABLED_SOURCES", "").split(",")
         if name.strip()
     }
-    due = [
-        name
-        for name, _fn, _override in sources.SOURCES
-        if name not in disabled
-        and (name not in SLOW_SOURCES or now - float(last_run.get(name) or 0) >= slow_interval)
-    ]
+    overrides = _source_intervals()
+    due = []
+    for name, _fn, _override in sources.SOURCES:
+        if name in disabled:
+            continue
+        last = float(last_run.get(name) or 0)
+        if name in overrides:
+            if now - last >= overrides[name]:
+                due.append(name)
+        elif name not in SLOW_SOURCES or now - last >= slow_interval:
+            due.append(name)
     if due:
         radar.run_scan(argparse.Namespace(dry_run=False, only=",".join(due), max_age=None))
         for name in due:
@@ -92,12 +115,13 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     interval = float(os.environ.get("SCAN_INTERVAL_SECONDS") or 60)
+    sleep_for = min([interval, *_source_intervals().values()])
     while True:
         try:
             tick(time.time())
         except Exception as exc:  # noqa: BLE001 - keep loop alive
             print(f"[loop] tick failed: {exc}", file=sys.stderr)
-        time.sleep(interval)
+        time.sleep(sleep_for)
 
 
 if __name__ == "__main__":

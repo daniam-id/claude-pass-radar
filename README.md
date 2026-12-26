@@ -20,7 +20,9 @@ terbuka ke publik.
 1. Salin `.env.example` menjadi `.env`, lalu isi `WAHA_API_KEY` dengan secret
    acak (mis. `uuidgen | tr -d '-'`). Semua env var terdokumentasi di
    `.env.example`; `DISABLED_SOURCES` (dipisah koma, mis.
-   `reddit_arctic`) melewati sumber tertentu tanpa menghapus kodenya.
+   `reddit_arctic`) melewati sumber tertentu tanpa menghapus kodenya, dan
+   `SOURCE_INTERVAL_SECONDS` (mis. `directory=10`) mengatur interval scan per
+   sumber.
 2. Nyalakan WAHA:
 
    ```bash
