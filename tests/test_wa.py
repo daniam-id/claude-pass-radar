@@ -30,10 +30,13 @@ class WahaClientTests(unittest.TestCase):
                 timeout=timeout,
                 retries=retries,
             )
-            return b'{"id": "true_123@g.us_ABC"}'
+            return (
+                b'{"key":{"remoteJid":"123@g.us","fromMe":true,"id":"3EB0EC4F0C156DA316DAD3"},'
+                b'"status":"PENDING"}'
+            )
 
         with patch.dict(os.environ, self.ENV, clear=True), patch.object(wa.sources, "http_get", fake_http):
-            self.assertEqual(wa.send_text("hi"), "true_123@g.us_ABC")
+            self.assertEqual(wa.send_text("hi"), "true_123@g.us_3EB0EC4F0C156DA316DAD3")
         self.assertTrue(seen["url"].endswith("/api/sendText"))
         self.assertEqual(seen["method"], "POST")
         self.assertEqual(seen["body"]["chatId"], "123@g.us")
@@ -47,10 +50,10 @@ class WahaClientTests(unittest.TestCase):
 
         def fake_http(url, *, method="GET", data=None, headers=None, timeout=20, retries=1):
             seen["body"] = json.loads(data)
-            return b'{"id": "m1"}'
+            return b'{"key":{"remoteJid":"999@g.us","fromMe":true,"id":"ABC"},"status":"PENDING"}'
 
         with patch.dict(os.environ, self.ENV, clear=True), patch.object(wa.sources, "http_get", fake_http):
-            wa.send_text("hi", chat_id="999@g.us")
+            self.assertEqual(wa.send_text("hi", chat_id="999@g.us"), "true_999@g.us_ABC")
         self.assertEqual(seen["body"]["chatId"], "999@g.us")
 
     def test_env_read_on_each_call(self):
@@ -58,7 +61,7 @@ class WahaClientTests(unittest.TestCase):
 
         def fake_http(url, *, method="GET", data=None, headers=None, timeout=20, retries=1):
             seen.append((url, json.loads(data)))
-            return b'{"id": "m1"}'
+            return b'{"key":{"remoteJid":"123@g.us","fromMe":true,"id":"m1"},"status":"PENDING"}'
 
         with patch.object(wa.sources, "http_get", fake_http):
             with patch.dict(os.environ, self.ENV, clear=True):
@@ -94,6 +97,20 @@ class WahaClientTests(unittest.TestCase):
         self.assertEqual(seen["body"]["reaction"], "🔴")
         self.assertEqual(seen["body"]["session"], "default")
         self.assertEqual(seen["headers"]["X-Api-Key"], "test-key")
+
+    def test_send_text_builds_full_id_for_false_from_me(self):
+        def fake_http(url, **kwargs):
+            return b'{"key":{"remoteJid":"123@g.us","fromMe":false,"id":"XYZ"},"status":"PENDING"}'
+
+        with patch.dict(os.environ, self.ENV, clear=True), patch.object(wa.sources, "http_get", fake_http):
+            self.assertEqual(wa.send_text("hi"), "false_123@g.us_XYZ")
+
+    def test_send_text_supports_legacy_id_shape(self):
+        def fake_http(url, **kwargs):
+            return b'{"id": "true_123@g.us_ABC"}'
+
+        with patch.dict(os.environ, self.ENV, clear=True), patch.object(wa.sources, "http_get", fake_http):
+            self.assertEqual(wa.send_text("hi"), "true_123@g.us_ABC")
 
     def test_send_text_raises_waha_error(self):
         def fake_http(url, **kwargs):
