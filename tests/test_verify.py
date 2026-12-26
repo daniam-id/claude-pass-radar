@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -39,13 +41,14 @@ class VerifyCodeTests(unittest.TestCase):
         subprocess_run = subprocess_run or (lambda *a, **k: completed())
         which = which or (lambda name: None)
         glob = glob or (lambda pattern: [])
+        isfile_fn = isfile if callable(isfile) else (lambda p: isfile)
         with (
             patch.dict(os.environ, base_env, clear=True),
             patch.object(radar.sources, "http_get", http),
             patch.object(radar.subprocess, "run", subprocess_run),
             patch.object(radar.shutil, "which", which),
-            patch.object(radar.os.path, "isfile", lambda p: isfile),
-            patch.object(radar.os, "access", lambda p, m: isfile),
+            patch.object(radar.os.path, "isfile", isfile_fn),
+            patch.object(radar.os, "access", lambda p, m: isfile_fn(p)),
             patch.object(radar.glob, "glob", glob),
         ):
             return radar.verify_code("H1r0X1CBXg")
@@ -311,6 +314,133 @@ class VerifyCodeTests(unittest.TestCase):
             raise RuntimeError("403")
 
         self.assertEqual(self.run_verify(http=boom, subprocess_run=fake_run), "valid")
+
+    def test_chromium_uses_temp_profile_and_cleans_up(self):
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            if args[0] == "/fake/obscura":
+                return completed(CHALLENGE_HTML)
+            return completed(VALID_DOM)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("403")
+
+        self.assertEqual(self.run_verify(http=boom, subprocess_run=fake_run), "valid")
+        chrome_args = calls[1]
+        self.assertIn("--disable-dev-shm-usage", chrome_args)
+        self.assertIn("--virtual-time-budget=20000", chrome_args)
+        profile_args = [a for a in chrome_args if a.startswith("--user-data-dir=")]
+        self.assertEqual(len(profile_args), 1)
+        profile = profile_args[0].split("=", 1)[1]
+        self.assertTrue(profile)
+        self.assertFalse(os.path.exists(profile))
+
+    def test_chromium_cleans_up_profile_on_timeout(self):
+        profiles = []
+
+        def fake_run(args, **kwargs):
+            if args[0] == "/fake/obscura":
+                return completed(CHALLENGE_HTML)
+            profiles.extend(a.split("=", 1)[1] for a in args if a.startswith("--user-data-dir="))
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("403")
+
+        self.assertEqual(self.run_verify(http=boom, subprocess_run=fake_run), "unverified")
+        self.assertEqual(len(profiles), 1)
+        self.assertFalse(os.path.exists(profiles[0]))
+
+    def test_chromium_regex_json_without_pre(self):
+        dom = f'<html><body><script>window.__DATA__ = {VALID_JSON};</script></body></html>'
+
+        def fake_run(args, **kwargs):
+            if args[0] == "/fake/obscura":
+                return completed(CHALLENGE_HTML)
+            return completed(dom)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("403")
+
+        self.assertEqual(self.run_verify(http=boom, subprocess_run=fake_run), "valid")
+
+    def test_chromium_picks_newest_playwright_version(self):
+        calls = []
+        old = "/home/u/.cache/ms-playwright/chromium-999/chrome-linux64/chrome"
+        new = "/home/u/.cache/ms-playwright/chromium-1260/chrome-linux64/chrome"
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            return completed(VALID_DOM)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("403")
+
+        def fake_glob(pattern):
+            return [old, new] if "ms-playwright" in pattern else []
+
+        self.assertEqual(
+            self.run_verify(env={}, http=boom, subprocess_run=fake_run, which=lambda n: None, glob=fake_glob),
+            "valid",
+        )
+        self.assertEqual(calls[0][0], new)
+
+    def test_chromium_explicit_usr_bin_path(self):
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            return completed(VALID_DOM)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("403")
+
+        def fake_isfile(path):
+            return path == "/usr/bin/chromium"
+
+        self.assertEqual(
+            self.run_verify(env={}, http=boom, subprocess_run=fake_run, which=lambda n: None, isfile=fake_isfile),
+            "valid",
+        )
+        self.assertEqual(calls[0][0], "/usr/bin/chromium")
+
+    def test_browser_calls_are_serialized(self):
+        state = {"active": 0, "max_active": 0}
+        guard = threading.Lock()
+
+        def fake_run(args, **kwargs):
+            with guard:
+                state["active"] += 1
+                state["max_active"] = max(state["max_active"], state["active"])
+            time.sleep(0.05)
+            with guard:
+                state["active"] -= 1
+            return completed(VALID_JSON)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("403")
+
+        results = []
+        with (
+            patch.dict(os.environ, {"OBSCURA_BIN": "/fake/obscura", "CHROME_BIN": "/fake/chrome"}, clear=True),
+            patch.object(radar.sources, "http_get", boom),
+            patch.object(radar.subprocess, "run", fake_run),
+            patch.object(radar.shutil, "which", lambda n: None),
+            patch.object(radar.os.path, "isfile", lambda p: False),
+            patch.object(radar.glob, "glob", lambda p: []),
+        ):
+            threads = [
+                threading.Thread(target=lambda: results.append(radar.verify_code("H1r0X1CBXg")))
+                for _ in range(2)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(results, ["valid", "valid"])
+        self.assertEqual(state["max_active"], 1)
 
 
 if __name__ == "__main__":

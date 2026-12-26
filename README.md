@@ -123,7 +123,7 @@ Opsional, aktifkan basic auth dengan `MONITOR_USER` dan `MONITOR_PASSWORD` di
 `.env`. Jangan pernah mengekspos monitor ke publik tanpa auth: halaman
 menampilkan link referral dan log service.
 
-## Verifikasi link (Cloudflare)
+## Verifikasi di IP datacenter (Cloudflare)
 
 `radar.verify_code` mencoba endpoint referral lewat HTTP biasa dulu. Kalau
 kena challenge Cloudflare atau error, ia mencoba browser headless:
