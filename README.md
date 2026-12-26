@@ -20,9 +20,10 @@ terbuka ke publik.
 1. Salin `.env.example` menjadi `.env`, lalu isi `WAHA_API_KEY` dengan secret
    acak (mis. `uuidgen | tr -d '-'`). Semua env var terdokumentasi di
    `.env.example`; `DISABLED_SOURCES` (dipisah koma, mis.
-   `reddit_arctic`) melewati sumber tertentu tanpa menghapus kodenya, dan
-   `SOURCE_INTERVAL_SECONDS` (mis. `directory=10`) mengatur interval scan per
-   sumber.
+   `reddit_arctic`) melewati sumber tertentu tanpa menghapus kodenya. Sumber
+   cepat di-scan tiap `SCAN_INTERVAL_SECONDS` (default 60), sumber lambat tiap
+   `SLOW_SOURCE_INTERVAL_SECONDS` (default 300), dan `SOURCE_INTERVAL_SECONDS`
+   (mis. `directory=10`) menimpa interval per sumber.
 2. Nyalakan WAHA:
 
    ```bash
@@ -177,4 +178,4 @@ python3 -m unittest -q
 - `.github/workflows/monitor.yml` masih menjalankan radar upstream; jangan
   dipakai untuk deployment ini.
 - State ada di `state/`: `seen.json` (radar), `sent.json` (link terkirim),
-  `pending.json` (antrean kirim), `loop.json` (jadwal sumber lambat).
+  `pending.json` (antrean kirim), `loop.json` (jadwal scan sumber).

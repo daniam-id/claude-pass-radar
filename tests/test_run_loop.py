@@ -202,6 +202,49 @@ class RunLoopTests(unittest.TestCase):
         for slow in ("github", "weir", "reddit_oauth", "searx"):
             self.assertIn(slow, only3)
 
+    def test_fast_sources_not_due_before_scan_interval_and_due_after(self):
+        self._tick(self.NOW)
+        scan, _ = self._tick(self.NOW + 59)
+        scan.assert_not_called()
+        scan2, _ = self._tick(self.NOW + 60)
+        only = set(scan2.call_args.args[0].only.split(","))
+        fast = {name for name, _fn, _override in sources.SOURCES} - run_loop.SLOW_SOURCES
+        self.assertEqual(only, fast)
+
+    def test_fast_source_missing_or_zero_last_run_is_due(self):
+        wa_state.save(
+            self.loop_path,
+            {"last_run": {"directory": self.NOW, "hackernews": 0}},
+        )
+        scan, _ = self._tick(self.NOW + 1)
+        only = set(scan.call_args.args[0].only.split(","))
+        self.assertIn("hackernews", only)
+        self.assertIn("bluesky", only)
+        self.assertNotIn("directory", only)
+
+    def test_scan_interval_defaults_to_60_seconds(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SCAN_INTERVAL_SECONDS", None)
+            self._tick(self.NOW)
+            scan, _ = self._tick(self.NOW + 59)
+            scan.assert_not_called()
+            scan2, _ = self._tick(self.NOW + 60)
+            only = set(scan2.call_args.args[0].only.split(","))
+            self.assertIn("hackernews", only)
+
+    def test_slow_sources_ignore_scan_interval(self):
+        with patch.dict(os.environ, {"SCAN_INTERVAL_SECONDS": "15"}, clear=False):
+            self._tick(self.NOW)
+            scan, _ = self._tick(self.NOW + 15)
+            only = set(scan.call_args.args[0].only.split(","))
+            self.assertIn("hackernews", only)
+            for slow in run_loop.SLOW_SOURCES:
+                self.assertNotIn(slow, only)
+            scan2, _ = self._tick(self.NOW + 300)
+            only2 = set(scan2.call_args.args[0].only.split(","))
+            for slow in run_loop.SLOW_SOURCES:
+                self.assertIn(slow, only2)
+
     def test_disabled_source_excluded_from_run_scan(self):
         with patch.dict(os.environ, {"DISABLED_SOURCES": "reddit_arctic"}, clear=False):
             scan, _ = self._tick()
@@ -248,14 +291,49 @@ class RunLoopTests(unittest.TestCase):
         ):
             self._tick(self.NOW)
             scan, _ = self._tick(self.NOW + 9)
+            scan.assert_not_called()
+            scan2, _ = self._tick(self.NOW + 10)
+            only2 = set(scan2.call_args.args[0].only.split(","))
+            self.assertEqual(only2, {"directory"})
+        loop = wa_state.load(self.loop_path)
+        self.assertEqual(loop["last_run"]["directory"], self.NOW + 10)
+
+    def test_source_override_larger_than_scan_interval_wins(self):
+        with patch.dict(
+            os.environ, {"SOURCE_INTERVAL_SECONDS": "directory=120"}, clear=False
+        ):
+            self._tick(self.NOW)
+            scan, _ = self._tick(self.NOW + 60)
             only = set(scan.call_args.args[0].only.split(","))
             self.assertNotIn("directory", only)
             self.assertIn("hackernews", only)
-            scan2, _ = self._tick(self.NOW + 10)
+            scan2, _ = self._tick(self.NOW + 120)
             only2 = set(scan2.call_args.args[0].only.split(","))
             self.assertIn("directory", only2)
-        loop = wa_state.load(self.loop_path)
-        self.assertEqual(loop["last_run"]["directory"], self.NOW + 10)
+
+    def test_fast_interval_scenario_with_directory_override(self):
+        with patch.dict(
+            os.environ,
+            {"SCAN_INTERVAL_SECONDS": "15", "SOURCE_INTERVAL_SECONDS": "directory=5"},
+            clear=False,
+        ):
+            self._tick(self.NOW)
+            scan, _ = self._tick(self.NOW + 5)
+            only = set(scan.call_args.args[0].only.split(","))
+            self.assertEqual(only, {"directory"})
+            scan2, _ = self._tick(self.NOW + 10)
+            only2 = set(scan2.call_args.args[0].only.split(","))
+            self.assertEqual(only2, {"directory"})
+            scan3, _ = self._tick(self.NOW + 15)
+            only3 = set(scan3.call_args.args[0].only.split(","))
+            self.assertIn("directory", only3)
+            self.assertIn("hackernews", only3)
+            for slow in run_loop.SLOW_SOURCES:
+                self.assertNotIn(slow, only3)
+            scan4, _ = self._tick(self.NOW + 300)
+            only4 = set(scan4.call_args.args[0].only.split(","))
+            for slow in run_loop.SLOW_SOURCES:
+                self.assertIn(slow, only4)
 
     def test_source_override_unknown_and_invalid_ignored(self):
         with patch.dict(
@@ -287,8 +365,11 @@ class RunLoopTests(unittest.TestCase):
         ):
             self._tick(self.NOW)
             scan, _ = self._tick(self.NOW + 10)
-        only = set(scan.call_args.args[0].only.split(","))
+            scan.assert_not_called()
+            scan2, _ = self._tick(self.NOW + 60)
+        only = set(scan2.call_args.args[0].only.split(","))
         self.assertNotIn("directory", only)
+        self.assertIn("hackernews", only)
         loop = wa_state.load(self.loop_path)
         self.assertNotIn("directory", loop["last_run"])
 
