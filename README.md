@@ -48,6 +48,49 @@ terbuka ke publik.
    journalctl -u claude-pass-wa -f
    ```
 
+## Deploy di atlantic
+
+VPS atlantic memakai QEMU Virtual CPU tanpa x86-64-v2/WASM SIMD, sehingga
+image resmi WAHA (sharp 0.35.5) gagal memuat libvips. Port 3000 juga sudah
+dipakai aplikasi lain, jadi WAHA di atlantic memakai port 3001.
+
+1. Build image WAHA lokal dengan sharp 0.32.6:
+
+   ```bash
+   docker build -f deploy/waha-local.Dockerfile -t waha-local:2026.11.1-sharp032 .
+   ```
+
+2. Set di `.env`:
+
+   ```ini
+   WAHA_IMAGE=waha-local:2026.11.1-sharp032
+   WAHA_HOST_PORT=3001
+   WAHA_URL=http://127.0.0.1:3001
+   WAHA_DASHBOARD_USERNAME=admin
+   WAHA_DASHBOARD_PASSWORD=<password>
+   ```
+
+3. Jalankan WAHA (tanpa file override):
+
+   ```bash
+   docker compose up -d
+   ```
+
+4. Unit systemd di repo sudah memakai `Environment=PYTHONUNBUFFERED=1` dan
+   berjalan sebagai `ubuntu`. Kalau sebelumnya service jalan sebagai root,
+   pindahkan dulu kepemilikan state sebelum restart:
+
+   ```bash
+   sudo chown -R ubuntu:ubuntu state out
+   sudo cp deploy/claude-pass-wa.service /etc/systemd/system/
+   sudo rm -f /etc/systemd/system/claude-pass-wa.service.d/unbuffered.conf
+   sudo systemctl daemon-reload
+   sudo systemctl restart claude-pass-wa
+   ```
+
+Tanpa `WAHA_IMAGE` dan `WAHA_HOST_PORT`, compose tetap memakai image resmi
+`devlikeapro/waha:latest-2026.11.1` di `127.0.0.1:3000` seperti sebelumnya.
+
 ## Verifikasi manual
 
 Kirim satu pesan uji ke grup:
