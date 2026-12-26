@@ -43,7 +43,12 @@ def send_text(text: str, chat_id: str | None = None, timeout: float = 20.0) -> s
     body = _request("POST", "/api/sendText", payload, timeout)
     try:
         data = json.loads(body.decode("utf-8", "replace"))
-        message_id = data.get("id")
+        key = data.get("key")
+        if isinstance(key, dict) and key.get("id") and key.get("remoteJid"):
+            prefix = "true" if key.get("fromMe") else "false"
+            message_id = f"{prefix}_{key['remoteJid']}_{key['id']}"
+        else:
+            message_id = data.get("id")
     except (ValueError, AttributeError) as exc:
         raise WahaError(f"WAHA sendText returned invalid response: {exc}") from exc
     if not message_id:
