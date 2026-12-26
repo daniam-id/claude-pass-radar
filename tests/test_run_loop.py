@@ -37,6 +37,7 @@ class RunLoopTests(unittest.TestCase):
                     "WAHA_GROUP_ID": "123@g.us",
                     "SLOW_SOURCE_INTERVAL_SECONDS": "300",
                     "SCAN_INTERVAL_SECONDS": "60",
+                    "SOURCE_INTERVAL_SECONDS": "",
                 },
                 clear=False,
             ),
@@ -241,6 +242,69 @@ class RunLoopTests(unittest.TestCase):
         expected = {name for name, _fn, _override in sources.SOURCES} - {"reddit_arctic"}
         self.assertEqual(only, expected)
 
+    def test_source_override_not_due_before_interval_and_due_after(self):
+        with patch.dict(
+            os.environ, {"SOURCE_INTERVAL_SECONDS": " directory = 10 "}, clear=False
+        ):
+            self._tick(self.NOW)
+            scan, _ = self._tick(self.NOW + 9)
+            only = set(scan.call_args.args[0].only.split(","))
+            self.assertNotIn("directory", only)
+            self.assertIn("hackernews", only)
+            scan2, _ = self._tick(self.NOW + 10)
+            only2 = set(scan2.call_args.args[0].only.split(","))
+            self.assertIn("directory", only2)
+        loop = wa_state.load(self.loop_path)
+        self.assertEqual(loop["last_run"]["directory"], self.NOW + 10)
+
+    def test_source_override_unknown_and_invalid_ignored(self):
+        with patch.dict(
+            os.environ,
+            {
+                "SOURCE_INTERVAL_SECONDS": (
+                    " bogus=5 , directory=abc , hackernews=0 , bluesky=-5 , "
+                    "mastodon , =10 , github= , searx=nan , lemmy=inf "
+                )
+            },
+            clear=False,
+        ):
+            self._tick(self.NOW)
+            scan, _ = self._tick(self.NOW + 60)
+        only = set(scan.call_args.args[0].only.split(","))
+        for fast in ("directory", "hackernews", "bluesky", "mastodon", "lemmy"):
+            self.assertIn(fast, only)
+        for slow in ("github", "searx"):
+            self.assertNotIn(slow, only)
+
+    def test_disabled_source_with_override_not_scanned(self):
+        with patch.dict(
+            os.environ,
+            {
+                "DISABLED_SOURCES": "directory",
+                "SOURCE_INTERVAL_SECONDS": "directory=10",
+            },
+            clear=False,
+        ):
+            self._tick(self.NOW)
+            scan, _ = self._tick(self.NOW + 10)
+        only = set(scan.call_args.args[0].only.split(","))
+        self.assertNotIn("directory", only)
+        loop = wa_state.load(self.loop_path)
+        self.assertNotIn("directory", loop["last_run"])
+
+    def test_no_source_override_keeps_existing_behavior(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SOURCE_INTERVAL_SECONDS", None)
+            self._tick(self.NOW)
+            scan, _ = self._tick(self.NOW + 60)
+            only = set(scan.call_args.args[0].only.split(","))
+            self.assertIn("directory", only)
+            self.assertNotIn("github", only)
+            scan2, _ = self._tick(self.NOW + 300)
+            only2 = set(scan2.call_args.args[0].only.split(","))
+            self.assertIn("directory", only2)
+            self.assertIn("github", only2)
+
     def test_all_sources_disabled_skips_run_scan(self):
         all_names = ",".join(name for name, _fn, _override in sources.SOURCES)
         with patch.dict(os.environ, {"DISABLED_SOURCES": all_names}, clear=False):
@@ -290,6 +354,52 @@ class RunLoopTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         sleep.assert_called_once_with(60.0)
         self.assertIn("boom", err.getvalue())
+
+    def test_main_sleep_uses_smallest_source_override(self):
+        self._isolate_root_logging()
+        calls = []
+
+        def fake_tick(now):
+            calls.append(now)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+
+        with patch.object(run_loop, "tick", fake_tick), patch.object(
+            run_loop.time, "sleep"
+        ) as sleep, patch.dict(
+            os.environ,
+            {
+                "SCAN_INTERVAL_SECONDS": "30",
+                "SOURCE_INTERVAL_SECONDS": "directory=10,bluesky=20",
+            },
+            clear=False,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                run_loop.main()
+        sleep.assert_called_once_with(10.0)
+
+    def test_main_sleep_keeps_interval_when_overrides_are_larger(self):
+        self._isolate_root_logging()
+        calls = []
+
+        def fake_tick(now):
+            calls.append(now)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+
+        with patch.object(run_loop, "tick", fake_tick), patch.object(
+            run_loop.time, "sleep"
+        ) as sleep, patch.dict(
+            os.environ,
+            {
+                "SCAN_INTERVAL_SECONDS": "30",
+                "SOURCE_INTERVAL_SECONDS": "directory=120",
+            },
+            clear=False,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                run_loop.main()
+        sleep.assert_called_once_with(30.0)
 
     def test_main_configures_logging_for_warnings(self):
         self._isolate_root_logging()
