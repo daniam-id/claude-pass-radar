@@ -18,7 +18,9 @@ terbuka ke publik.
 ## Setup
 
 1. Salin `.env.example` menjadi `.env`, lalu isi `WAHA_API_KEY` dengan secret
-   acak (mis. `uuidgen | tr -d '-'`).
+   acak (mis. `uuidgen | tr -d '-'`). Semua env var terdokumentasi di
+   `.env.example`; `DISABLED_SOURCES` (dipisah koma, mis.
+   `reddit_arctic`) melewati sumber tertentu tanpa menghapus kodenya.
 2. Nyalakan WAHA:
 
    ```bash

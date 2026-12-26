@@ -201,6 +201,54 @@ class RunLoopTests(unittest.TestCase):
         for slow in ("github", "weir", "reddit_oauth", "searx"):
             self.assertIn(slow, only3)
 
+    def test_disabled_source_excluded_from_run_scan(self):
+        with patch.dict(os.environ, {"DISABLED_SOURCES": "reddit_arctic"}, clear=False):
+            scan, _ = self._tick()
+        scan.assert_called_once()
+        only = set(scan.call_args.args[0].only.split(","))
+        self.assertNotIn("reddit_arctic", only)
+        expected = {name for name, _fn, _override in sources.SOURCES} - {"reddit_arctic"}
+        self.assertEqual(only, expected)
+        loop = wa_state.load(self.loop_path)
+        self.assertEqual(set(loop["last_run"]), expected)
+
+    def test_disabled_sources_unset_runs_all_sources(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DISABLED_SOURCES", None)
+            scan, _ = self._tick()
+        scan.assert_called_once()
+        only = set(scan.call_args.args[0].only.split(","))
+        expected = {name for name, _fn, _override in sources.SOURCES}
+        self.assertEqual(only, expected)
+
+    def test_disabled_sources_empty_runs_all_sources(self):
+        with patch.dict(os.environ, {"DISABLED_SOURCES": ""}, clear=False):
+            scan, _ = self._tick()
+        scan.assert_called_once()
+        only = set(scan.call_args.args[0].only.split(","))
+        expected = {name for name, _fn, _override in sources.SOURCES}
+        self.assertEqual(only, expected)
+
+    def test_disabled_sources_whitespace_and_unknown_ignored(self):
+        with patch.dict(
+            os.environ,
+            {"DISABLED_SOURCES": " reddit_arctic , , bogus_source "},
+            clear=False,
+        ):
+            scan, _ = self._tick()
+        scan.assert_called_once()
+        only = set(scan.call_args.args[0].only.split(","))
+        expected = {name for name, _fn, _override in sources.SOURCES} - {"reddit_arctic"}
+        self.assertEqual(only, expected)
+
+    def test_all_sources_disabled_skips_run_scan(self):
+        all_names = ",".join(name for name, _fn, _override in sources.SOURCES)
+        with patch.dict(os.environ, {"DISABLED_SOURCES": all_names}, clear=False):
+            scan, rc = self._tick()
+        scan.assert_not_called()
+        rc.assert_called_once()
+        self.assertEqual(wa_state.load(self.loop_path), {})
+
     def test_tick_propagates_run_scan_exception(self):
         def boom(args):
             raise RuntimeError("boom")
