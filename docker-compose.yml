@@ -1,14 +1,17 @@
 services:
   waha:
-    image: devlikeapro/waha:latest-2026.11.1
+    image: ${WAHA_IMAGE:-devlikeapro/waha:latest-2026.11.1}
     container_name: waha
     restart: unless-stopped
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${WAHA_HOST_PORT:-3000}:3000"
     volumes:
       - waha_sessions:/app/.sessions
     environment:
       WHATSAPP_API_KEY: ${WAHA_API_KEY}
+      # Pass-through dari .env; kalau tidak di-set, WAHA pakai default (password acak).
+      WAHA_DASHBOARD_USERNAME:
+      WAHA_DASHBOARD_PASSWORD:
 
 volumes:
   waha_sessions:
