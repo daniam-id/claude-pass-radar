@@ -91,6 +91,38 @@ dipakai aplikasi lain, jadi WAHA di atlantic memakai port 3001.
 Tanpa `WAHA_IMAGE` dan `WAHA_HOST_PORT`, compose tetap memakai image resmi
 `devlikeapro/waha:latest-2026.11.1` di `127.0.0.1:3000` seperti sebelumnya.
 
+## Monitor web
+
+Dashboard read-only untuk memantau service loop, sesi WAHA, link terkirim,
+antrean pending, jadwal sumber, dan log terbaru. Hanya stdlib Python.
+
+```bash
+python3 monitor.py
+```
+
+Default listen di `127.0.0.1:3002` (ubah lewat `MONITOR_PORT`). Endpoint:
+`/` (dashboard), `/api/status` (JSON), `/healthz` (`ok`).
+
+Pasang sebagai service:
+
+```bash
+sudo cp deploy/claude-pass-monitor.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now claude-pass-monitor
+```
+
+Akses dari laptop/HP lewat Tailscale (hanya tailnet, tidak membuka port publik):
+
+```bash
+sudo tailscale serve --bg --https=8444 3002
+```
+
+Lalu buka `https://atlantic-exit.tail425a62.ts.net:8444`.
+
+Opsional, aktifkan basic auth dengan `MONITOR_USER` dan `MONITOR_PASSWORD` di
+`.env`. Jangan pernah mengekspos monitor ke publik tanpa auth: halaman
+menampilkan link referral dan log service.
+
 ## Verifikasi manual
 
 Kirim satu pesan uji ke grup:

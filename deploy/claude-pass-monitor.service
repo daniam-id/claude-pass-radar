@@ -1,0 +1,18 @@
+[Unit]
+Description=Claude Pass Radar web monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/claude-pass-radar
+EnvironmentFile=/opt/claude-pass-radar/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 monitor.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
