@@ -155,7 +155,7 @@ Di atlantic, pasang binary Obscura v0.2.9
 Sumber publik yang dipindai: `directory`, `reddit_arctic`, `hackernews`,
 `github`, `bluesky`, `mastodon`, `lemmy`, `lobsters`, `fourchan`, `telegram`,
 `telegram_embed`, `rss`, `news_rss`, `weir`, `reddit_oauth`, `searx`, `bing`,
-`youtube`.
+`youtube`, `exa`.
 
 - `telegram_embed`: channel Telegram yang preview publiknya ditutup, lewat
   halaman embed per pesan (`t.me/<channel>/<id>?embed=1`). Atur
@@ -165,6 +165,10 @@ Sumber publik yang dipindai: `directory`, `reddit_arctic`, `hackernews`,
   instagram, x, twitter, threads, tiktok, dan facebook.
 - `youtube`: halaman hasil pencarian YouTube (urut tanggal upload). Item tidak
   punya timestamp, jadi hanya ikut kalau `ALLOW_UNDATED=1`.
+- `exa`: pencarian Exa API (`POST https://api.exa.ai/search`, query
+  `"claude.ai/referral"`, tipe `keyword`, jendela `EXA_WINDOW_MINUTES` default
+  180 menit). Atur `EXA_API_KEYS` (dipisah koma) atau `EXA_API_KEY`; key
+  dirotasi round-robin dan pindah ke key berikutnya saat kena HTTP 429/402.
 
 ## Verifikasi manual
 

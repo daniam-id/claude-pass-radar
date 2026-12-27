@@ -1236,6 +1236,89 @@ def fetch_youtube(now: float, env: Mapping[str, str]) -> list[Item]:
 
 
 # --------------------------------------------------------------------------- #
+# 17. Exa search API (optional; configured via EXA_API_KEYS)
+# --------------------------------------------------------------------------- #
+
+EXA_SEARCH_URL = "https://api.exa.ai/search"
+EXA_DEFAULT_WINDOW_MINUTES = 180
+_exa_key_index = 0
+
+
+def _exa_keys(env: Mapping[str, str]) -> list[str]:
+    raw = env.get("EXA_API_KEYS", "").strip() or env.get("EXA_API_KEY", "").strip()
+    return [key.strip() for key in raw.split(",") if key.strip()]
+
+
+def parse_exa_results(data: Any) -> list[Item]:
+    items: list[Item] = []
+    for result in (data or {}).get("results") or []:
+        if not isinstance(result, dict):
+            continue
+        title = str(result.get("title") or "")
+        text = str(result.get("text") or "")
+        body = f"{title}\n{text}" if title else text
+        if not body.strip():
+            continue
+        items.append(
+            Item(
+                source="exa",
+                text=body,
+                ts=parse_iso(result.get("publishedDate")),
+                url=str(result.get("url") or ""),
+            )
+        )
+    return items
+
+
+def fetch_exa(now: float, env: Mapping[str, str]) -> list[Item]:
+    global _exa_key_index
+    keys = _exa_keys(env)
+    if not keys:
+        raise SkipSource("EXA_API_KEYS not set")
+    window_raw = env.get("EXA_WINDOW_MINUTES", "").strip()
+    try:
+        window_minutes = float(window_raw) if window_raw else EXA_DEFAULT_WINDOW_MINUTES
+    except ValueError:
+        window_minutes = EXA_DEFAULT_WINDOW_MINUTES
+    start = datetime.fromtimestamp(now - window_minutes * 60, tz=timezone.utc)
+    payload = {
+        "query": '"claude.ai/referral"',
+        "numResults": 20,
+        "type": "keyword",
+        "startPublishedDate": start.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "contents": {"text": {"maxCharacters": 2000}},
+    }
+    body = json.dumps(payload).encode("utf-8")
+    start_index = _exa_key_index % len(keys)
+    last_error: Exception | None = None
+    for offset in range(len(keys)):
+        idx = (start_index + offset) % len(keys)
+        try:
+            data = get_json(
+                EXA_SEARCH_URL,
+                timeout=25,
+                method="POST",
+                data=body,
+                headers={
+                    "x-api-key": keys[idx],
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                retries=0,
+            )
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            if exc.code in (429, 402):
+                exc.close()
+                continue
+            raise
+        _exa_key_index = (idx + 1) % len(keys)
+        return parse_exa_results(data)
+    assert last_error is not None
+    raise RuntimeError(f"exa: all {len(keys)} keys failed: {last_error}")
+
+
+# --------------------------------------------------------------------------- #
 # Registry: (name, fetcher, max_age_minutes override or None)
 # --------------------------------------------------------------------------- #
 
@@ -1260,4 +1343,5 @@ SOURCES: list[tuple[str, SourceFn, float | None]] = [
     ("searx", fetch_searx, None),
     ("bing", fetch_bing, None),
     ("youtube", fetch_youtube, None),
+    ("exa", fetch_exa, None),
 ]
