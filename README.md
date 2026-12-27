@@ -150,6 +150,22 @@ Di atlantic, pasang binary Obscura v0.2.9
 (`obscura-x86_64-linux-stealth.tar.gz`) ke `~/.local/bin/obscura`;
 `obscura-worker` tidak diperlukan untuk `fetch`.
 
+## Sumber
+
+Sumber publik yang dipindai: `directory`, `reddit_arctic`, `hackernews`,
+`github`, `bluesky`, `mastodon`, `lemmy`, `lobsters`, `fourchan`, `telegram`,
+`telegram_embed`, `rss`, `news_rss`, `weir`, `reddit_oauth`, `searx`, `bing`,
+`youtube`.
+
+- `telegram_embed`: channel Telegram yang preview publiknya ditutup, lewat
+  halaman embed per pesan (`t.me/<channel>/<id>?embed=1`). Atur
+  `TELEGRAM_EMBED_CHANNELS` dengan format `channel:start_id` (mis.
+  `marketinfobansos:190`); kursor disimpan di `state/tg_state.json`.
+- `bing`: pencarian web Bing lewat RSS, termasuk filter `site:` untuk
+  instagram, x, twitter, threads, tiktok, dan facebook.
+- `youtube`: halaman hasil pencarian YouTube (urut tanggal upload). Item tidak
+  punya timestamp, jadi hanya ikut kalau `ALLOW_UNDATED=1`.
+
 ## Verifikasi manual
 
 Kirim satu pesan uji ke grup:
@@ -178,4 +194,5 @@ python3 -m unittest -q
 - `.github/workflows/monitor.yml` masih menjalankan radar upstream; jangan
   dipakai untuk deployment ini.
 - State ada di `state/`: `seen.json` (radar), `sent.json` (link terkirim),
-  `pending.json` (antrean kirim), `loop.json` (jadwal scan sumber).
+  `pending.json` (antrean kirim), `loop.json` (jadwal scan sumber),
+  `tg_state.json` (kursor `telegram_embed`).

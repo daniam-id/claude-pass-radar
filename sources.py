@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import gzip
 import json
+import os
 import re
 import time
 import urllib.error
@@ -709,6 +710,120 @@ def fetch_telegram(now: float, env: Mapping[str, str]) -> list[Item]:
 
 
 # --------------------------------------------------------------------------- #
+# 10b. Telegram closed-preview channels via per-message embed pages
+# --------------------------------------------------------------------------- #
+
+TG_STATE_PATH = "state/tg_state.json"
+
+
+def _load_tg_state(path: str | None = None) -> dict[str, int]:
+    path = TG_STATE_PATH if path is None else path
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (FileNotFoundError, ValueError, OSError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    state: dict[str, int] = {}
+    for channel, value in data.items():
+        try:
+            state[str(channel)] = int(value)
+        except (TypeError, ValueError):
+            continue
+    return state
+
+
+def _save_tg_state(state: dict[str, int], path: str | None = None) -> None:
+    path = TG_STATE_PATH if path is None else path
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def _parse_embed_channels(raw: str) -> list[tuple[str, int]]:
+    channels: list[tuple[str, int]] = []
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        channel, sep, start = entry.partition(":")
+        channel = channel.strip().lstrip("@").strip("/")
+        if not sep or not channel:
+            continue
+        try:
+            start_id = int(start.strip())
+        except ValueError:
+            continue
+        channels.append((channel, start_id))
+    return channels
+
+
+def parse_telegram_embed_page(page: str, channel: str, mid: int) -> Item | None:
+    text_match = re.search(
+        r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', page, re.DOTALL
+    )
+    if not text_match:
+        return None
+    raw_text = text_match.group(1)
+    text = clean_text(raw_text).strip()
+    extra = [href for href in re.findall(r'href="([^"]+)"', raw_text) if href not in text]
+    if extra:
+        text = "\n".join([text, *extra]) if text else "\n".join(extra)
+    if not text:
+        return None
+    time_match = re.search(r'<time[^>]+datetime="([^"]+)"', page)
+    return Item(
+        source=f"telegram_embed:{channel}",
+        text=text,
+        ts=parse_iso(time_match.group(1)) if time_match else None,
+        url=f"https://t.me/{channel}/{mid}",
+    )
+
+
+def fetch_telegram_embed(now: float, env: Mapping[str, str]) -> list[Item]:
+    raw = env.get("TELEGRAM_EMBED_CHANNELS", "").strip()
+    if not raw:
+        raise SkipSource("TELEGRAM_EMBED_CHANNELS not set")
+    channels = _parse_embed_channels(raw)
+    if not channels:
+        return []
+    state = _load_tg_state()
+    items: list[Item] = []
+    errors: list[str] = []
+    for channel, start_id in channels:
+        last = state.get(channel, start_id)
+        highest = last
+        for mid in range(last + 1, last + 25):
+            url = f"https://t.me/{urllib.parse.quote(channel)}/{mid}?embed=1"
+            try:
+                page = get_text(url, timeout=15, headers={"Accept": "text/html"})
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                break
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{channel}/{mid}: {exc}")
+                break
+            if f"/{channel.lower()}/{mid}" not in page.lower():
+                if mid - last > 6:
+                    break
+                continue
+            highest = max(highest, mid)
+            item = parse_telegram_embed_page(page, channel, mid)
+            if item is not None:
+                items.append(item)
+        state[channel] = highest
+    _save_tg_state(state)
+    if not items and errors:
+        raise RuntimeError("; ".join(errors[:2]))
+    return items
+
+
+# --------------------------------------------------------------------------- #
 # 11. RSS / Atom feeds (NodeLoc, Linux.do, V2EX, extras, news search)
 # --------------------------------------------------------------------------- #
 
@@ -932,6 +1047,152 @@ def fetch_searx(now: float, env: Mapping[str, str]) -> list[Item]:
 
 
 # --------------------------------------------------------------------------- #
+# 15. Bing RSS web search
+# --------------------------------------------------------------------------- #
+
+BING_QUERIES = [
+    '"claude.ai/referral"',
+    '"claude.ai/referral" site:instagram.com',
+    '"claude.ai/referral" site:x.com',
+    '"claude.ai/referral" site:twitter.com',
+    '"claude.ai/referral" site:threads.net',
+    '"claude.ai/referral" site:tiktok.com',
+    '"claude.ai/referral" site:facebook.com',
+]
+
+
+def parse_bing_rss(xml_text: str) -> list[Item]:
+    try:
+        root = ET.fromstring(xml_text.strip())
+    except ET.ParseError:
+        return []
+    items: list[Item] = []
+    for el in root.iter():
+        if _local(el.tag) != "item":
+            continue
+        title = ""
+        description = ""
+        link = ""
+        date_text = ""
+        for child in el:
+            name = _local(child.tag)
+            text = "".join(child.itertext())
+            if name == "title":
+                title = text
+            elif name == "description":
+                description = text
+            elif name == "link":
+                link = text.strip()
+            elif name == "pubdate":
+                date_text = text.strip()
+        text = clean_text(f"{title}\n{description}").strip()
+        if not text:
+            continue
+        items.append(Item(source="bing", text=text, ts=parse_date(date_text), url=link))
+    return items
+
+
+def fetch_bing(now: float, env: Mapping[str, str]) -> list[Item]:
+    items: list[Item] = []
+    errors: list[str] = []
+    for query in BING_QUERIES:
+        params = {"q": query, "format": "rss", "count": "50"}
+        url = f"https://www.bing.com/search?{urllib.parse.urlencode(params)}"
+        try:
+            xml_text = get_text(url, timeout=20, headers={"Accept": "application/rss+xml"})
+        except Exception as exc:  # noqa: BLE001
+            errors.append(str(exc))
+            continue
+        items.extend(parse_bing_rss(xml_text))
+    if not items and errors:
+        raise RuntimeError("; ".join(errors[:2]))
+    return items
+
+
+# --------------------------------------------------------------------------- #
+# 16. YouTube search page
+# --------------------------------------------------------------------------- #
+
+YOUTUBE_SEARCH_URL = (
+    "https://www.youtube.com/results?search_query=claude+pro+guest+pass+referral&sp=CAI%3D"
+)
+_YOUTUBE_REFERRAL_RE = re.compile(
+    r"claude\.ai(?:\\?/|%2[fF])(?:referral|invite)(?:\\?/|%2[fF])[A-Za-z0-9_-]{6,64}",
+    re.IGNORECASE,
+)
+
+
+def _youtube_text(value: Any) -> str:
+    if not isinstance(value, dict):
+        return ""
+    simple = value.get("simpleText")
+    if isinstance(simple, str):
+        return simple
+    runs = value.get("runs")
+    if isinstance(runs, list):
+        return "".join(str(run.get("text") or "") for run in runs if isinstance(run, dict))
+    return ""
+
+
+def _youtube_videos(value: Any, out: list[dict[str, Any]]) -> None:
+    if isinstance(value, dict):
+        video = value.get("videoRenderer")
+        if isinstance(video, dict):
+            out.append(video)
+        for child in value.values():
+            _youtube_videos(child, out)
+    elif isinstance(value, list):
+        for child in value:
+            _youtube_videos(child, out)
+
+
+def parse_youtube_page(page: str) -> list[Item]:
+    items: list[Item] = []
+    found_codes: set[str] = set()
+    match = re.search(r"var\s+ytInitialData\s*=\s*(\{.*?\});\s*</script>", page, re.DOTALL)
+    if match:
+        try:
+            data = json.loads(match.group(1))
+        except ValueError:
+            data = None
+        videos: list[dict[str, Any]] = []
+        if data is not None:
+            _youtube_videos(data, videos)
+        for video in videos:
+            parts = [
+                _youtube_text(video.get("title")),
+                _youtube_text(video.get("descriptionSnippet")),
+            ]
+            for meta in video.get("detailedMetadataSnippets") or []:
+                if isinstance(meta, dict):
+                    parts.append(_youtube_text(meta.get("snippetText")))
+            text = clean_text("\n".join(part for part in parts if part)).strip()
+            codes = extract_codes(text)
+            if not codes:
+                continue
+            found_codes.update(codes)
+            video_id = str(video.get("videoId") or "")
+            url = f"https://www.youtube.com/watch?v={video_id}" if video_id else YOUTUBE_SEARCH_URL
+            items.append(Item(source="youtube", text=text, ts=None, url=url))
+    for found in _YOUTUBE_REFERRAL_RE.finditer(page):
+        codes = extract_codes(found.group(0))
+        if not codes or all(code in found_codes for code in codes):
+            continue
+        found_codes.update(codes)
+        start = max(0, found.start() - 300)
+        end = min(len(page), found.end() + 300)
+        snippet = " ".join(clean_text(page[start:end]).split())
+        text = f"{snippet}\n{found.group(0)}".strip()
+        items.append(Item(source="youtube", text=text, ts=None, url=YOUTUBE_SEARCH_URL))
+    return items
+
+
+def fetch_youtube(now: float, env: Mapping[str, str]) -> list[Item]:
+    page = get_text(YOUTUBE_SEARCH_URL, timeout=25, headers={"Accept": "text/html"})
+    return parse_youtube_page(page)
+
+
+# --------------------------------------------------------------------------- #
 # Registry: (name, fetcher, max_age_minutes override or None)
 # --------------------------------------------------------------------------- #
 
@@ -948,9 +1209,12 @@ SOURCES: list[tuple[str, SourceFn, float | None]] = [
     ("lobsters", fetch_lobsters, None),
     ("fourchan", fetch_fourchan, None),
     ("telegram", fetch_telegram, None),
+    ("telegram_embed", fetch_telegram_embed, None),
     ("rss", fetch_rss, None),
     ("news_rss", fetch_news_rss, None),
     ("weir", fetch_weir, None),
     ("reddit_oauth", fetch_reddit_oauth, None),
     ("searx", fetch_searx, None),
+    ("bing", fetch_bing, None),
+    ("youtube", fetch_youtube, None),
 ]
