@@ -453,10 +453,155 @@ class YoutubeTests(unittest.TestCase):
         self.assertEqual(extract_codes(items[0].text), ["AbCdEf1234"])
 
 
+class ExaTests(unittest.TestCase):
+    NOW = 1798100520.0
+    KEYS = {"EXA_API_KEYS": "key-one,key-two,key-three"}
+
+    def setUp(self):
+        patcher = patch.object(sources, "_exa_key_index", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _response(self):
+        return {
+            "results": [
+                {
+                    "title": "Free Claude Pro guest pass",
+                    "text": "claim https://claude.ai/referral/eNYseUdkEQ now",
+                    "publishedDate": "2026-12-24T07:00:00.000Z",
+                    "url": "https://www.threads.com/@someone/post/abc",
+                },
+                {
+                    "title": "",
+                    "text": "",
+                    "publishedDate": "2026-12-24T06:00:00.000Z",
+                    "url": "https://example.com/empty",
+                },
+            ]
+        }
+
+    def test_skip_source_when_no_keys(self):
+        for env in ({}, {"EXA_API_KEYS": ""}, {"EXA_API_KEYS": "  ,  "}):
+            with self.assertRaises(sources.SkipSource):
+                sources.fetch_exa(self.NOW, env)
+
+    def test_fetch_exa_request_and_parse(self):
+        calls = []
+
+        def fake_get_json(url, **kwargs):
+            calls.append((url, kwargs))
+            return self._response()
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            items = sources.fetch_exa(self.NOW, self.KEYS)
+
+        self.assertEqual(len(calls), 1)
+        url, kwargs = calls[0]
+        self.assertEqual(url, "https://api.exa.ai/search")
+        self.assertEqual(kwargs["method"], "POST")
+        self.assertEqual(kwargs["retries"], 0)
+        self.assertEqual(kwargs["headers"]["x-api-key"], "key-one")
+        self.assertEqual(kwargs["headers"]["Content-Type"], "application/json")
+        body = json.loads(kwargs["data"].decode("utf-8"))
+        self.assertEqual(body["query"], '"claude.ai/referral"')
+        self.assertEqual(body["numResults"], 20)
+        self.assertEqual(body["type"], "keyword")
+        self.assertEqual(body["startPublishedDate"], "2026-12-24T05:22:00Z")
+        self.assertEqual(body["contents"], {"text": {"maxCharacters": 2000}})
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertEqual(item.source, "exa")
+        self.assertEqual(
+            item.text,
+            "Free Claude Pro guest pass\nclaim https://claude.ai/referral/eNYseUdkEQ now",
+        )
+        self.assertEqual(item.ts, sources.parse_iso("2026-12-24T07:00:00.000Z"))
+        self.assertEqual(item.url, "https://www.threads.com/@someone/post/abc")
+        self.assertEqual(extract_codes(item.text), ["eNYseUdkEQ"])
+
+    def test_window_env_respected(self):
+        bodies = []
+
+        def fake_get_json(url, **kwargs):
+            bodies.append(json.loads(kwargs["data"].decode("utf-8")))
+            return {"results": []}
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            sources.fetch_exa(self.NOW, {"EXA_API_KEYS": "k", "EXA_WINDOW_MINUTES": "60"})
+        self.assertEqual(bodies[0]["startPublishedDate"], "2026-12-24T07:22:00Z")
+
+    def test_key_rotation_on_429_and_402(self):
+        calls = []
+
+        def fake_get_json(url, **kwargs):
+            key = kwargs["headers"]["x-api-key"]
+            calls.append(key)
+            if key == "key-one":
+                raise http_error(url, 429)
+            if key == "key-two":
+                raise http_error(url, 402)
+            return self._response()
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            items = sources.fetch_exa(self.NOW, self.KEYS)
+        self.assertEqual(calls, ["key-one", "key-two", "key-three"])
+        self.assertEqual(len(items), 1)
+
+    def test_round_robin_across_consecutive_scans(self):
+        calls = []
+
+        def fake_get_json(url, **kwargs):
+            calls.append(kwargs["headers"]["x-api-key"])
+            return {"results": []}
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            for _ in range(4):
+                sources.fetch_exa(self.NOW, self.KEYS)
+        self.assertEqual(calls, ["key-one", "key-two", "key-three", "key-one"])
+
+    def test_all_keys_rate_limited_raises_runtime_error(self):
+        calls = []
+
+        def fake_get_json(url, **kwargs):
+            calls.append(kwargs["headers"]["x-api-key"])
+            raise http_error(url, 429)
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            with self.assertRaises(RuntimeError) as ctx:
+                sources.fetch_exa(self.NOW, self.KEYS)
+        self.assertEqual(calls, ["key-one", "key-two", "key-three"])
+        self.assertIn("429", str(ctx.exception))
+
+    def test_other_http_error_propagates_without_rotating(self):
+        calls = []
+
+        def fake_get_json(url, **kwargs):
+            calls.append(kwargs["headers"]["x-api-key"])
+            raise http_error(url, 500)
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                sources.fetch_exa(self.NOW, self.KEYS)
+        ctx.exception.close()
+        self.assertEqual(calls, ["key-one"])
+
+    def test_single_exa_api_key_fallback(self):
+        calls = []
+
+        def fake_get_json(url, **kwargs):
+            calls.append(kwargs["headers"]["x-api-key"])
+            return {"results": []}
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            sources.fetch_exa(self.NOW, {"EXA_API_KEY": "solo"})
+        self.assertEqual(calls, ["solo"])
+
+
 class RegistryTests(unittest.TestCase):
     def test_new_sources_registered(self):
         names = {name for name, _fn, _override in sources.SOURCES}
-        self.assertTrue({"telegram_embed", "bing", "youtube"} <= names)
+        self.assertTrue({"telegram_embed", "bing", "youtube", "exa"} <= names)
+        self.assertIn(("exa", sources.fetch_exa, None), sources.SOURCES)
 
 
 if __name__ == "__main__":
