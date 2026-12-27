@@ -692,6 +692,49 @@ def parse_telegram_page(page: str, channel: str) -> list[Item]:
     return items
 
 
+BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+TCO_MAX_RESOLUTIONS = 10
+_TCO_RE = re.compile(r"https?://t\.co/[A-Za-z0-9]+")
+_TCO_REFERRAL_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?claude\.ai/(?:referral|invite)/[A-Za-z0-9_-]{6,64}",
+    re.IGNORECASE,
+)
+
+
+def _resolve_tco(url: str) -> str | None:
+    try:
+        body = http_get(
+            url,
+            timeout=10,
+            headers={"User-Agent": BROWSER_UA, "Accept": "text/html"},
+            retries=0,
+        )
+    except Exception:  # noqa: BLE001 - resolution failures are ignored
+        return None
+    text = body.decode("utf-8", "replace").replace("\\/", "/")
+    match = _TCO_REFERRAL_RE.search(text)
+    if not match:
+        return None
+    found = match.group(0)
+    return found if found.lower().startswith("http") else f"https://{found}"
+
+
+def resolve_tco_items(items: list[Item], max_resolutions: int = TCO_MAX_RESOLUTIONS) -> list[Item]:
+    resolved: dict[str, str | None] = {}
+    remaining = max_resolutions
+    for item in items:
+        for url in dict.fromkeys(_TCO_RE.findall(item.text)):
+            if url not in resolved:
+                if remaining <= 0:
+                    continue
+                remaining -= 1
+                resolved[url] = _resolve_tco(url)
+            referral = resolved[url]
+            if referral and referral not in item.text:
+                item.text = f"{item.text}\n{referral}"
+    return items
+
+
 def fetch_telegram(now: float, env: Mapping[str, str]) -> list[Item]:
     raw = env.get("TELEGRAM_CHANNELS", "").strip() or "claudereferrallinks,aiatmax"
     channels = [c.strip().strip("/") for c in raw.split(",") if c.strip()]
@@ -706,7 +749,7 @@ def fetch_telegram(now: float, env: Mapping[str, str]) -> list[Item]:
         items.extend(parse_telegram_page(page, channel))
     if not items and errors:
         raise RuntimeError("; ".join(errors[:2]))
-    return items
+    return resolve_tco_items(items)
 
 
 # --------------------------------------------------------------------------- #
@@ -820,7 +863,7 @@ def fetch_telegram_embed(now: float, env: Mapping[str, str]) -> list[Item]:
     _save_tg_state(state)
     if not items and errors:
         raise RuntimeError("; ".join(errors[:2]))
-    return items
+    return resolve_tco_items(items)
 
 
 # --------------------------------------------------------------------------- #
