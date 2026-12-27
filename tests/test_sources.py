@@ -157,6 +157,145 @@ class TelegramEmbedTests(unittest.TestCase):
         self.assertEqual(self._read_state(), {"chan": 190})
 
 
+class TcoResolutionTests(unittest.TestCase):
+    NOW = 1798100520.0
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.state_path = os.path.join(self._tmp.name, "tg_state.json")
+        patcher = patch.object(sources, "TG_STATE_PATH", self.state_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_tco_meta_refresh_resolves_to_code(self):
+        tco_body = (
+            b'<head><noscript><META http-equiv="refresh" '
+            b'content="0;URL=https://claude.ai/referral/17x6yWGU4A"></noscript>'
+            b'<title>https://claude.ai/referral/17x6yWGU4A</title></head>'
+        )
+        calls = []
+
+        def fake_http_get(url, **kwargs):
+            calls.append((url, kwargs))
+            if url.startswith("https://t.me/"):
+                return embed_page("chan", 191, "Langsung claim: https://t.co/V99I5SIelN").encode()
+            if url == "https://t.co/V99I5SIelN":
+                return tco_body
+            raise http_error(url)
+
+        with patch.object(sources, "http_get", side_effect=fake_http_get):
+            items = sources.fetch_telegram_embed(self.NOW, {"TELEGRAM_EMBED_CHANNELS": "chan:190"})
+
+        self.assertEqual(len(items), 1)
+        self.assertEqual(extract_codes(items[0].text), ["17x6yWGU4A"])
+        tco_calls = [(url, kwargs) for url, kwargs in calls if url.startswith("https://t.co/")]
+        self.assertEqual(len(tco_calls), 1)
+        self.assertEqual(tco_calls[0][1]["timeout"], 10)
+        self.assertIn("Mozilla/5.0", tco_calls[0][1]["headers"]["User-Agent"])
+
+    def test_tco_location_replace_resolves_to_code(self):
+        tco_body = (
+            b'<script>window.opener = null; '
+            b'location.replace("https:\\/\\/claude.ai\\/referral\\/QwErTy9876")</script>'
+        )
+
+        def fake_http_get(url, **kwargs):
+            if url.startswith("https://t.me/"):
+                return embed_page("chan", 191, "claim https://t.co/AbCdEf1234").encode()
+            if url == "https://t.co/AbCdEf1234":
+                return tco_body
+            raise http_error(url)
+
+        with patch.object(sources, "http_get", side_effect=fake_http_get):
+            items = sources.fetch_telegram_embed(self.NOW, {"TELEGRAM_EMBED_CHANNELS": "chan:190"})
+
+        self.assertEqual(len(items), 1)
+        self.assertEqual(extract_codes(items[0].text), ["QwErTy9876"])
+
+    def test_tco_failure_leaves_item_unchanged(self):
+        def fake_http_get(url, **kwargs):
+            if url.startswith("https://t.me/"):
+                return embed_page("chan", 191, "Langsung claim: https://t.co/V99I5SIelN").encode()
+            if url == "https://t.co/V99I5SIelN":
+                raise RuntimeError("boom")
+            raise http_error(url)
+
+        with patch.object(sources, "http_get", side_effect=fake_http_get):
+            items = sources.fetch_telegram_embed(self.NOW, {"TELEGRAM_EMBED_CHANNELS": "chan:190"})
+
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].text, "Langsung claim: https://t.co/V99I5SIelN")
+        self.assertEqual(extract_codes(items[0].text), [])
+
+    def test_tco_resolution_capped_per_scan(self):
+        tco_calls = []
+
+        def fake_http_get(url, **kwargs):
+            if url.startswith("https://t.me/"):
+                mid = int(url.split("/")[-1].split("?")[0])
+                if mid > 202:
+                    return fallback_page().encode()
+                return embed_page("chan", mid, f"claim https://t.co/tok{mid}").encode()
+            if url.startswith("https://t.co/"):
+                tco_calls.append(url)
+                token = url.rsplit("/", 1)[-1]
+                code = f"AbCdEf{token[-2:]}"
+                return (
+                    f'<META http-equiv="refresh" content="0;URL=https://claude.ai/referral/{code}">'
+                ).encode()
+            raise http_error(url)
+
+        with patch.object(sources, "http_get", side_effect=fake_http_get):
+            items = sources.fetch_telegram_embed(self.NOW, {"TELEGRAM_EMBED_CHANNELS": "chan:190"})
+
+        self.assertEqual(len(tco_calls), 10)
+        self.assertEqual(len(items), 12)
+        self.assertEqual(len([item for item in items if extract_codes(item.text)]), 10)
+
+    def test_tco_deduped_per_scan(self):
+        tco_calls = []
+
+        def fake_http_get(url, **kwargs):
+            if url.endswith("/191?embed=1"):
+                return embed_page("chan", 191, "claim https://t.co/V99I5SIelN").encode()
+            if url.endswith("/192?embed=1"):
+                return embed_page("chan", 192, "again https://t.co/V99I5SIelN").encode()
+            if url == "https://t.co/V99I5SIelN":
+                tco_calls.append(url)
+                return b'<META http-equiv="refresh" content="0;URL=https://claude.ai/referral/17x6yWGU4A">'
+            raise http_error(url)
+
+        with patch.object(sources, "http_get", side_effect=fake_http_get):
+            items = sources.fetch_telegram_embed(self.NOW, {"TELEGRAM_EMBED_CHANNELS": "chan:190"})
+
+        self.assertEqual(len(tco_calls), 1)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(extract_codes(items[0].text), ["17x6yWGU4A"])
+        self.assertEqual(extract_codes(items[1].text), ["17x6yWGU4A"])
+
+    def test_telegram_source_resolves_tco(self):
+        page = (
+            '<div class="tgme_widget_message " data-post="chan/191">'
+            '<div class="tgme_widget_message_text js-message_text">'
+            "claim https://t.co/V99I5SIelN</div>"
+            '<time datetime="2026-12-22T06:13:57+00:00">Dec 22</time></div>'
+        )
+
+        def fake_http_get(url, **kwargs):
+            if url == "https://t.me/s/chan":
+                return page.encode()
+            if url == "https://t.co/V99I5SIelN":
+                return b'<META http-equiv="refresh" content="0;URL=https://claude.ai/referral/17x6yWGU4A">'
+            raise http_error(url)
+
+        with patch.object(sources, "http_get", side_effect=fake_http_get):
+            items = sources.fetch_telegram(self.NOW, {"TELEGRAM_CHANNELS": "chan"})
+
+        self.assertEqual(len(items), 1)
+        self.assertEqual(extract_codes(items[0].text), ["17x6yWGU4A"])
+
+
 class BingTests(unittest.TestCase):
     NOW = 1798100520.0
     RSS = """<?xml version="1.0" encoding="utf-8" ?>
