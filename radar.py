@@ -144,7 +144,8 @@ def _parse_status(text: str) -> str | None:
     if isinstance(data, dict):
         valid = data.get("is_valid")
         if valid is True:
-            return "valid"
+            campaign = str(data.get("campaign") or "").lower()
+            return "valid" if "guest_pass" in campaign else "invalid"
         if valid is False:
             return "invalid"
     return None

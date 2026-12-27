@@ -14,6 +14,9 @@ import radar
 URL = "https://claude.ai/api/referral/code/H1r0X1CBXg"
 VALID_JSON = '{"code":"H1r0X1CBXg","campaign":"claude_code_guest_pass_a47c","is_valid":true}'
 INVALID_JSON = '{"code":"H1r0X1CBXg","campaign":"claude_code_guest_pass_a47c","is_valid":false}'
+INVITE_CONTEST_JSON = '{"code":"RQutmu83HQ","campaign":"claude_invite_contest","is_valid":true}'
+NO_CAMPAIGN_JSON = '{"code":"H1r0X1CBXg","is_valid":true}'
+RATE_LIMIT_JSON = '{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}'
 VALID_DOM = f"<html><body><pre>{VALID_JSON}</pre></body></html>"
 INVALID_DOM = f"<html><body><pre>{INVALID_JSON}</pre></body></html>"
 CHALLENGE_HTML = "<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>"
@@ -67,6 +70,24 @@ class VerifyCodeTests(unittest.TestCase):
 
     def test_plain_http_null_is_invalid(self):
         self.assertEqual(self.run_verify(http=lambda *a, **k: b"null"), "invalid")
+
+    def test_plain_http_invite_contest_campaign_is_invalid(self):
+        self.assertEqual(
+            self.run_verify(http=lambda *a, **k: INVITE_CONTEST_JSON.encode()),
+            "invalid",
+        )
+
+    def test_plain_http_missing_campaign_is_invalid(self):
+        self.assertEqual(
+            self.run_verify(http=lambda *a, **k: NO_CAMPAIGN_JSON.encode()),
+            "invalid",
+        )
+
+    def test_plain_http_rate_limit_error_is_unverified(self):
+        self.assertEqual(
+            self.run_verify(http=lambda *a, **k: RATE_LIMIT_JSON.encode()),
+            "unverified",
+        )
 
     def test_plain_http_exception_falls_back_to_obscura(self):
         calls = []
