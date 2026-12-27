@@ -1,0 +1,324 @@
+"""Offline unit tests for the extra sources (telegram_embed, bing, youtube)."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+import urllib.error
+import urllib.parse
+from unittest.mock import patch
+
+import sources
+from extract import extract_codes
+
+
+def embed_page(channel: str, mid: int, text: str, dt: str = "2026-12-22T06:13:57+00:00") -> str:
+    return (
+        f'<html><head><link rel="canonical" href="https://t.me/{channel}/{mid}"></head><body>'
+        f'<div class="tgme_widget_message_text js-message_text" dir="auto">{text}</div>'
+        f'<time datetime="{dt}" class="datetime">Dec 22</time>'
+        "</body></html>"
+    )
+
+
+def fallback_page() -> str:
+    return "<html><body><div>Post not found</div></body></html>"
+
+
+def http_error(url: str, code: int = 404) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(url, code, "Not Found", {}, None)
+
+
+class TelegramEmbedTests(unittest.TestCase):
+    NOW = 1798100520.0
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.state_path = os.path.join(self._tmp.name, "nested", "tg_state.json")
+        patcher = patch.object(sources, "TG_STATE_PATH", self.state_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _write_state(self, data) -> None:
+        os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+        with open(self.state_path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+
+    def _read_state(self) -> dict:
+        with open(self.state_path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_skip_source_when_env_unset_or_empty(self):
+        for env in ({}, {"TELEGRAM_EMBED_CHANNELS": ""}, {"TELEGRAM_EMBED_CHANNELS": "   "}):
+            with self.assertRaises(sources.SkipSource):
+                sources.fetch_telegram_embed(self.NOW, env)
+
+    def test_cursor_advances_and_stops_on_http_error(self):
+        calls = []
+
+        def fake_get_text(url, **kwargs):
+            calls.append((url, kwargs))
+            if url.endswith("/191?embed=1"):
+                return embed_page("chan", 191, 'pass <a href="https://claude.ai/referral/AbCdEf1234">link</a>')
+            if url.endswith("/192?embed=1"):
+                return embed_page("chan", 192, "second https://claude.ai/referral/QwErTy9876")
+            raise http_error(url)
+
+        with patch.object(sources, "get_text", side_effect=fake_get_text):
+            items = sources.fetch_telegram_embed(self.NOW, {"TELEGRAM_EMBED_CHANNELS": "chan:190"})
+
+        self.assertEqual([url for url, _ in calls], [
+            "https://t.me/chan/191?embed=1",
+            "https://t.me/chan/192?embed=1",
+            "https://t.me/chan/193?embed=1",
+        ])
+        self.assertEqual(calls[0][1]["timeout"], 15)
+        self.assertEqual(calls[0][1]["headers"]["Accept"], "text/html")
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0].source, "telegram_embed:chan")
+        self.assertEqual(items[0].url, "https://t.me/chan/191")
+        self.assertEqual(items[0].ts, sources.parse_iso("2026-12-22T06:13:57+00:00"))
+        self.assertEqual(extract_codes(items[0].text), ["AbCdEf1234"])
+        self.assertNotIn("<a", items[0].text)
+        self.assertEqual(extract_codes(items[1].text), ["QwErTy9876"])
+        self.assertEqual(self._read_state(), {"chan": 192})
+        self.assertFalse(os.path.exists(self.state_path + ".tmp"))
+
+    def test_existing_cursor_is_used_instead_of_start_id(self):
+        self._write_state({"chan": 195})
+        calls = []
+
+        def fake_get_text(url, **kwargs):
+            calls.append(url)
+            if url.endswith("/196?embed=1"):
+                return embed_page("chan", 196, "https://claude.ai/referral/AbCdEf1234")
+            raise http_error(url)
+
+        with patch.object(sources, "get_text", side_effect=fake_get_text):
+            items = sources.fetch_telegram_embed(self.NOW, {"TELEGRAM_EMBED_CHANNELS": "chan:190"})
+
+        self.assertEqual(calls, ["https://t.me/chan/196?embed=1", "https://t.me/chan/197?embed=1"])
+        self.assertEqual(len(items), 1)
+        self.assertEqual(self._read_state(), {"chan": 196})
+
+    def test_fallback_page_continues_within_gap_and_breaks_after_six(self):
+        calls = []
+
+        def fake_get_text(url, **kwargs):
+            calls.append(url)
+            mid = int(url.split("/")[-1].split("?")[0])
+            if mid in (192, 194):
+                return embed_page("chan", mid, f"https://claude.ai/referral/AbCdEf{mid}xyz")
+            return fallback_page()
+
+        with patch.object(sources, "get_text", side_effect=fake_get_text):
+            items = sources.fetch_telegram_embed(self.NOW, {"TELEGRAM_EMBED_CHANNELS": "chan:190"})
+
+        mids = [int(url.split("/")[-1].split("?")[0]) for url in calls]
+        self.assertEqual(mids, [191, 192, 193, 194, 195, 196, 197])
+        self.assertEqual([item.url for item in items], ["https://t.me/chan/192", "https://t.me/chan/194"])
+        self.assertEqual(self._read_state(), {"chan": 194})
+
+    def test_corrupt_state_falls_back_to_start_id(self):
+        os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+        with open(self.state_path, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        calls = []
+
+        def fake_get_text(url, **kwargs):
+            calls.append(url)
+            if url.endswith("/191?embed=1"):
+                return embed_page("chan", 191, "https://claude.ai/referral/AbCdEf1234")
+            raise http_error(url)
+
+        with patch.object(sources, "get_text", side_effect=fake_get_text):
+            items = sources.fetch_telegram_embed(self.NOW, {"TELEGRAM_EMBED_CHANNELS": "chan:190"})
+
+        self.assertEqual(calls[0], "https://t.me/chan/191?embed=1")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(self._read_state(), {"chan": 191})
+
+    def test_first_message_missing_returns_empty_and_keeps_cursor(self):
+        self._write_state({"chan": 190})
+        calls = []
+
+        def fake_get_text(url, **kwargs):
+            calls.append(url)
+            return fallback_page()
+
+        with patch.object(sources, "get_text", side_effect=fake_get_text):
+            items = sources.fetch_telegram_embed(self.NOW, {"TELEGRAM_EMBED_CHANNELS": "chan:190"})
+
+        self.assertEqual(items, [])
+        self.assertEqual(len(calls), 7)
+        self.assertEqual(self._read_state(), {"chan": 190})
+
+
+class BingTests(unittest.TestCase):
+    NOW = 1798100520.0
+    RSS = """<?xml version="1.0" encoding="utf-8" ?>
+    <rss version="2.0"><channel><title>Bing</title>
+    <item>
+      <title>Free &amp; pass</title>
+      <link>https://www.instagram.com/p/abc/</link>
+      <description>&lt;p&gt;Grab https://claude.ai/referral/AbCdEf1234 now&lt;/p&gt;</description>
+      <pubDate>Sat, 26 Dec 2026 23:51:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>No link</title>
+      <link>https://example.com/post</link>
+      <description>nothing here</description>
+      <pubDate>Sat, 26 Dec 2026 23:00:00 GMT</pubDate>
+    </item>
+    </channel></rss>"""
+
+    def test_parse_bing_rss(self):
+        items = sources.parse_bing_rss(self.RSS)
+        self.assertEqual(len(items), 2)
+        first = items[0]
+        self.assertEqual(first.source, "bing")
+        self.assertEqual(first.url, "https://www.instagram.com/p/abc/")
+        self.assertEqual(first.ts, sources.parse_date("Sat, 26 Dec 2026 23:51:00 GMT"))
+        self.assertIn("Free & pass", first.text)
+        self.assertNotIn("<p>", first.text)
+        self.assertEqual(extract_codes(first.text), ["AbCdEf1234"])
+        self.assertEqual(items[1].ts, sources.parse_date("Sat, 26 Dec 2026 23:00:00 GMT"))
+
+    def test_parse_bing_rss_malformed_returns_empty(self):
+        self.assertEqual(sources.parse_bing_rss("not xml"), [])
+
+    def test_fetch_bing_queries_and_headers(self):
+        calls = []
+
+        def fake_get_text(url, **kwargs):
+            calls.append((url, kwargs))
+            return self.RSS
+
+        with patch.object(sources, "get_text", side_effect=fake_get_text):
+            items = sources.fetch_bing(self.NOW, {})
+
+        self.assertEqual(len(calls), 7)
+        queries = []
+        for url, kwargs in calls:
+            parsed = urllib.parse.urlparse(url)
+            self.assertEqual(parsed.netloc, "www.bing.com")
+            self.assertEqual(parsed.path, "/search")
+            params = urllib.parse.parse_qs(parsed.query)
+            self.assertEqual(params["format"], ["rss"])
+            self.assertEqual(params["count"], ["50"])
+            queries.append(params["q"][0])
+            self.assertEqual(kwargs["headers"]["Accept"], "application/rss+xml")
+        self.assertEqual(queries[0], '"claude.ai/referral"')
+        for site in ("instagram.com", "x.com", "twitter.com", "threads.net", "tiktok.com", "facebook.com"):
+            self.assertIn(f'"claude.ai/referral" site:{site}', queries)
+        self.assertEqual(len(items), 14)
+        self.assertTrue(all(item.source == "bing" for item in items))
+
+    def test_fetch_bing_partial_failure_keeps_items(self):
+        def fake_get_text(url, **kwargs):
+            if "instagram" in url:
+                raise RuntimeError("boom")
+            return self.RSS
+
+        with patch.object(sources, "get_text", side_effect=fake_get_text):
+            items = sources.fetch_bing(self.NOW, {})
+        self.assertEqual(len(items), 12)
+
+    def test_fetch_bing_all_fail_raises(self):
+        with patch.object(sources, "get_text", side_effect=RuntimeError("down")):
+            with self.assertRaises(RuntimeError):
+                sources.fetch_bing(self.NOW, {})
+
+
+class YoutubeTests(unittest.TestCase):
+    NOW = 1798100520.0
+
+    def test_parse_youtube_page_raw_html_link(self):
+        page = "<html><body><div>Free pass https://claude.ai/referral/AbCdEf1234 here</div></body></html>"
+        items = sources.parse_youtube_page(page)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].source, "youtube")
+        self.assertIsNone(items[0].ts)
+        self.assertEqual(items[0].url, sources.YOUTUBE_SEARCH_URL)
+        self.assertEqual(extract_codes(items[0].text), ["AbCdEf1234"])
+
+    def test_parse_youtube_page_ytinitialdata(self):
+        data = {
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [
+                                {
+                                    "itemSectionRenderer": {
+                                        "contents": [
+                                            {
+                                                "videoRenderer": {
+                                                    "videoId": "abc123",
+                                                    "title": {"runs": [{"text": "Free Claude Pro guest pass"}]},
+                                                    "detailedMetadataSnippets": [
+                                                        {
+                                                            "snippetText": {
+                                                                "runs": [
+                                                                    {
+                                                                        "text": "claim at https://claude.ai/referral/QwErTy9876 now"
+                                                                    }
+                                                                ]
+                                                            }
+                                                        }
+                                                    ],
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+        page = f"<html><script>var ytInitialData = {json.dumps(data)};</script></html>"
+        items = sources.parse_youtube_page(page)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].source, "youtube")
+        self.assertIsNone(items[0].ts)
+        self.assertEqual(items[0].url, "https://www.youtube.com/watch?v=abc123")
+        self.assertEqual(extract_codes(items[0].text), ["QwErTy9876"])
+        self.assertIn("Free Claude Pro guest pass", items[0].text)
+
+    def test_parse_youtube_page_no_links(self):
+        self.assertEqual(sources.parse_youtube_page("<html><body>nothing</body></html>"), [])
+
+    def test_fetch_youtube_url_and_headers(self):
+        calls = []
+
+        def fake_get_text(url, **kwargs):
+            calls.append((url, kwargs))
+            return "<html><body>https://claude.ai/referral/AbCdEf1234</body></html>"
+
+        with patch.object(sources, "get_text", side_effect=fake_get_text):
+            items = sources.fetch_youtube(self.NOW, {})
+
+        self.assertEqual(len(calls), 1)
+        url, kwargs = calls[0]
+        self.assertEqual(
+            url,
+            "https://www.youtube.com/results?search_query=claude+pro+guest+pass+referral&sp=CAI%3D",
+        )
+        self.assertEqual(kwargs["headers"]["Accept"], "text/html")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(extract_codes(items[0].text), ["AbCdEf1234"])
+
+
+class RegistryTests(unittest.TestCase):
+    def test_new_sources_registered(self):
+        names = {name for name, _fn, _override in sources.SOURCES}
+        self.assertTrue({"telegram_embed", "bing", "youtube"} <= names)
+
+
+if __name__ == "__main__":
+    unittest.main()
