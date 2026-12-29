@@ -253,6 +253,37 @@ class RunLoopTests(unittest.TestCase):
             only4 = set(scan4.call_args.args[0].only.split(","))
             self.assertIn("webz", only4)
 
+    def test_treg_is_slow_with_3600_default_and_override_respected(self):
+        self.assertIn("treg", run_loop.SLOW_SOURCES)
+        self._tick(self.NOW)
+        scan, _ = self._tick(self.NOW + 300)
+        only = set(scan.call_args.args[0].only.split(","))
+        self.assertNotIn("treg", only)
+        scan2, _ = self._tick(self.NOW + 3599)
+        only2 = set(scan2.call_args.args[0].only.split(","))
+        self.assertNotIn("treg", only2)
+        scan3, _ = self._tick(self.NOW + 3600)
+        only3 = set(scan3.call_args.args[0].only.split(","))
+        self.assertIn("treg", only3)
+        with patch.dict(
+            os.environ, {"SOURCE_INTERVAL_SECONDS": "treg=600"}, clear=False
+        ):
+            scan4, _ = self._tick(self.NOW + 4199)
+            only4 = set(scan4.call_args.args[0].only.split(","))
+            self.assertNotIn("treg", only4)
+            scan5, _ = self._tick(self.NOW + 4200)
+            only5 = set(scan5.call_args.args[0].only.split(","))
+            self.assertIn("treg", only5)
+        with patch.dict(
+            os.environ, {"SOURCE_INTERVAL_SECONDS": "treg=7200"}, clear=False
+        ):
+            scan6, _ = self._tick(self.NOW + 11399)
+            only6 = set(scan6.call_args.args[0].only.split(","))
+            self.assertNotIn("treg", only6)
+            scan7, _ = self._tick(self.NOW + 11400)
+            only7 = set(scan7.call_args.args[0].only.split(","))
+            self.assertIn("treg", only7)
+
     def test_slow_sources_throttled_for_300_seconds(self):
         self._tick(self.NOW)
         scan, _ = self._tick(self.NOW + 60)
@@ -305,8 +336,9 @@ class RunLoopTests(unittest.TestCase):
                 self.assertNotIn(slow, only)
             scan2, _ = self._tick(self.NOW + 300)
             only2 = set(scan2.call_args.args[0].only.split(","))
-            for slow in run_loop.SLOW_SOURCES:
+            for slow in run_loop.SLOW_SOURCES - set(run_loop.SOURCE_DEFAULT_INTERVALS):
                 self.assertIn(slow, only2)
+            self.assertNotIn("treg", only2)
 
     def test_disabled_source_excluded_from_run_scan(self):
         with patch.dict(os.environ, {"DISABLED_SOURCES": "reddit_arctic"}, clear=False):
@@ -395,8 +427,9 @@ class RunLoopTests(unittest.TestCase):
                 self.assertNotIn(slow, only3)
             scan4, _ = self._tick(self.NOW + 300)
             only4 = set(scan4.call_args.args[0].only.split(","))
-            for slow in run_loop.SLOW_SOURCES:
+            for slow in run_loop.SLOW_SOURCES - set(run_loop.SOURCE_DEFAULT_INTERVALS):
                 self.assertIn(slow, only4)
+            self.assertNotIn("treg", only4)
 
     def test_source_override_unknown_and_invalid_ignored(self):
         with patch.dict(

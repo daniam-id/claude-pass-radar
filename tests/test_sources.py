@@ -1379,6 +1379,348 @@ class WebzTests(unittest.TestCase):
         self.assertNotIn("test-token-123", str(ctx.exception))
 
 
+class TregTests(unittest.TestCase):
+    NOW = 1798100520.0
+    ENV = {"TREG_API_TOKEN": "test-treg-token-123"}
+
+    def _web_response(self) -> dict:
+        return {
+            "output": {
+                "results": [
+                    {
+                        "position": 1,
+                        "title": "Free Claude pass",
+                        "site_name": "example.com",
+                        "snippet": "grab https://claude.ai/referral/WebCode1234",
+                        "url": "https://example.com/free-claude",
+                    },
+                    {
+                        "position": 2,
+                        "title": "No code here",
+                        "description": "just chatting",
+                        "url": "https://example.com/other",
+                    },
+                ],
+                "count": 2,
+            },
+            "raw": {"results": []},
+            "_treg": {"served_by": "crawl4ai.web.search", "outcome": "hit", "charged_micro": 0},
+        }
+
+    def _x_response(self) -> dict:
+        return {
+            "output": {
+                "posts": [
+                    {
+                        "text": "claim https://claude.ai/referral/XCode12345",
+                        "url": "https://x.com/someone/status/1",
+                        "authorUsername": "someone",
+                    },
+                    {"text": "nothing here", "url": "https://x.com/someone/status/2"},
+                ],
+                "next_cursor": None,
+            },
+            "raw": {},
+            "_treg": {"served_by": "crawl4ai.x.search.posts", "outcome": "hit"},
+        }
+
+    def _reddit_response(self) -> dict:
+        return {
+            "output": {
+                "posts": [
+                    {
+                        "title": "claude pass",
+                        "selftext": "https://claude.ai/referral/RedditCode1",
+                        "url": "https://www.reddit.com/r/test/comments/1",
+                        "author": "redditor",
+                    },
+                    {
+                        "title": "no code",
+                        "selftext": "chat",
+                        "url": "https://www.reddit.com/r/test/comments/2",
+                    },
+                ]
+            },
+            "raw": {},
+            "_treg": {"served_by": "crawl4ai.reddit.search.posts", "outcome": "hit"},
+        }
+
+    def _threads_response(self) -> dict:
+        return {
+            "success": True,
+            "credits_charged": 1,
+            "posts": [
+                {
+                    "id": "1",
+                    "code": "ABC123",
+                    "caption": {"text": "get https://claude.ai/referral/ThreadsCode1"},
+                    "like_count": 5,
+                    "taken_at": 1798000000,
+                    "user": {"username": "threadster", "full_name": "Thread User"},
+                },
+                {
+                    "id": "2",
+                    "code": "DEF456",
+                    "caption": {"text": "no links"},
+                    "user": {"username": "other"},
+                },
+            ],
+        }
+
+    def _all_responses(self):
+        return [self._web_response(), self._x_response(), self._reddit_response(), self._threads_response()]
+
+    def test_skip_source_when_token_missing(self):
+        for env in ({}, {"TREG_API_TOKEN": ""}, {"TREG_API_TOKEN": "   "}):
+            with self.assertRaises(sources.SkipSource):
+                sources.fetch_treg(self.NOW, env)
+
+    def test_fetch_treg_requests_four_endpoints_with_auth_and_query(self):
+        calls = []
+
+        def fake_get_json(url, **kwargs):
+            calls.append((url, kwargs))
+            return self._all_responses()[len(calls) - 1]
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            items = sources.fetch_treg(self.NOW, self.ENV)
+
+        self.assertEqual(len(calls), 4)
+        expected_tools = [
+            "treg.web.search:free",
+            "treg.x.search.posts:free",
+            "treg.reddit.search.posts:free",
+            "scrapecreators.v1-threads-search:free",
+        ]
+        for (url, kwargs), tool_id in zip(calls, expected_tools):
+            parsed = urllib.parse.urlparse(url)
+            self.assertEqual(f"{parsed.scheme}://{parsed.netloc}{parsed.path}", f"https://treg.to/call/{tool_id}")
+            self.assertEqual(kwargs["headers"]["X-Treg-Token"], "test-treg-token-123")
+            self.assertEqual(kwargs["retries"], 0)
+        for _url, kwargs in calls[:3]:
+            self.assertEqual(kwargs["method"], "POST")
+            self.assertEqual(json.loads(kwargs["data"]), {"q": '"claude.ai/referral"'})
+            self.assertEqual(kwargs["headers"]["Content-Type"], "application/json")
+        threads_url, threads_kwargs = calls[3]
+        self.assertEqual(urllib.parse.parse_qs(urllib.parse.urlparse(threads_url).query), {"query": ['"claude.ai/referral"']})
+        self.assertEqual(threads_kwargs.get("method", "GET"), "GET")
+        self.assertNotIn("data", threads_kwargs)
+
+        self.assertEqual(
+            [item.source for item in items],
+            ["treg:web", "treg:x", "treg:reddit", "treg:threads"],
+        )
+        self.assertEqual(
+            [item.url for item in items],
+            [
+                "https://example.com/free-claude",
+                "https://x.com/someone/status/1",
+                "https://www.reddit.com/r/test/comments/1",
+                "https://www.threads.net/@threadster/post/ABC123",
+            ],
+        )
+        for item in items:
+            self.assertEqual(item.ts, self.NOW)
+        self.assertEqual(
+            [extract_codes(item.text) for item in items],
+            [["WebCode1234"], ["XCode12345"], ["RedditCode1"], ["ThreadsCode1"]],
+        )
+
+    def test_item_text_combines_title_snippet_and_url_and_uses_discovery_time(self):
+        data = {
+            "output": {
+                "results": [
+                    {
+                        "title": "Free Claude pass",
+                        "description": "claim now",
+                        "url": "https://claude.ai/referral/GNnPjENPvw",
+                    }
+                ]
+            },
+            "_treg": {"outcome": "hit"},
+        }
+        with patch.object(sources, "get_json", side_effect=[data, {"posts": []}, {"posts": []}, {"posts": []}]):
+            items = sources.fetch_treg(self.NOW, self.ENV)
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertEqual(item.source, "treg:web")
+        self.assertIn("Free Claude pass", item.text)
+        self.assertIn("claim now", item.text)
+        self.assertIn("https://claude.ai/referral/GNnPjENPvw", item.text)
+        self.assertEqual(item.ts, self.NOW)
+        self.assertEqual(item.url, "https://claude.ai/referral/GNnPjENPvw")
+        self.assertEqual(extract_codes(item.text), ["GNnPjENPvw"])
+
+    def test_result_without_codes_produces_no_item(self):
+        empty = {
+            "output": {
+                "results": [{"title": "no links", "snippet": "nothing", "url": "https://e.com/x"}],
+                "posts": [{"text": "no links", "url": "https://x.com/a/status/1"}],
+            }
+        }
+        with patch.object(sources, "get_json", side_effect=[empty, empty, empty, {"posts": []}]):
+            items = sources.fetch_treg(self.NOW, self.ENV)
+        self.assertEqual(items, [])
+
+    def test_direct_provider_shapes_and_nested_field_fallbacks(self):
+        web = {
+            "results": [
+                {
+                    "name": "Direct result",
+                    "description": "see https://claude.ai/referral/AltCode1234",
+                    "link": "https://site.example/direct",
+                }
+            ],
+            "count": 1,
+        }
+        x = {
+            "output": {
+                "posts": [
+                    {
+                        "text": "shortened https://t.co/abc",
+                        "entities": {
+                            "urls": [{"expanded_url": "https://claude.ai/referral/XEntity1234"}]
+                        },
+                        "author": {"username": "entity_user"},
+                    }
+                ]
+            }
+        }
+        reddit = {"posts": [{"title": "claude.ai/referral/RedditAlt1", "url": "https://reddit.com/r/a/comments/1"}]}
+        threads = {"posts": [{"text": "https://claude.ai/referral/ThreadAlt1", "url": "https://threads.net/x"}]}
+        with patch.object(sources, "get_json", side_effect=[web, x, reddit, threads]):
+            items = sources.fetch_treg(self.NOW, self.ENV)
+        self.assertEqual(
+            [extract_codes(item.text) for item in items],
+            [["AltCode1234"], ["XEntity1234"], ["RedditAlt1"], ["ThreadAlt1"]],
+        )
+        self.assertEqual(items[0].url, "https://site.example/direct")
+        self.assertEqual(items[1].url, "")
+        self.assertEqual(items[1].author, "entity_user")
+
+    def test_partial_failure_keeps_other_endpoint_items(self):
+        def fake_get_json(url, **kwargs):
+            if "treg.web.search:free" in url:
+                raise http_error(url, 500)
+            if "treg.x.search.posts:free" in url:
+                return self._x_response()
+            if "treg.reddit.search.posts:free" in url:
+                body = io.BytesIO(
+                    b'{"detail":{"error":"sponsored_refused","message":"Used up for today."}}'
+                )
+                raise urllib.error.HTTPError(url, 429, "Too Many Requests", {"Retry-After": "3600"}, body)
+            return self._threads_response()
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            items = sources.fetch_treg(self.NOW, self.ENV)
+        self.assertEqual([item.source for item in items], ["treg:x", "treg:threads"])
+
+    def test_all_endpoints_fail_raises_runtime_error_without_token(self):
+        def fake_get_json(url, **kwargs):
+            raise http_error(url, 500)
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            with self.assertRaises(RuntimeError) as ctx:
+                sources.fetch_treg(self.NOW, self.ENV)
+        self.assertIn("500", str(ctx.exception))
+        self.assertIn("treg:web", str(ctx.exception))
+        self.assertIn("treg:x", str(ctx.exception))
+        self.assertNotIn("test-treg-token-123", str(ctx.exception))
+
+    def test_401_unauthorized_raises_runtime_error_with_status(self):
+        def fake_get_json(url, **kwargs):
+            raise http_error(url, 401)
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            with self.assertRaises(RuntimeError) as ctx:
+                sources.fetch_treg(self.NOW, self.ENV)
+        self.assertIn("401", str(ctx.exception))
+        self.assertNotIn("test-treg-token-123", str(ctx.exception))
+
+    def test_429_limit_refusal_on_all_endpoints_raises_runtime_error(self):
+        def fake_get_json(url, **kwargs):
+            body = io.BytesIO(
+                b'{"detail":{"error":"sponsored_refused","endpoint_id":"treg.web.search:free",'
+                b'"message":"Used up for today. They reset at 00:00 UTC."}}'
+            )
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", {"Retry-After": "3600"}, body)
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            with self.assertRaises(RuntimeError) as ctx:
+                sources.fetch_treg(self.NOW, self.ENV)
+        message = str(ctx.exception)
+        self.assertIn("429", message)
+        self.assertIn("sponsored_refused", message)
+        self.assertIn("Used up for today", message)
+        self.assertIn("retry-after 3600", message)
+        self.assertNotIn("test-treg-token-123", message)
+
+    def test_429_on_one_endpoint_still_returns_other_items(self):
+        def fake_get_json(url, **kwargs):
+            if "treg.x.search.posts:free" in url:
+                body = io.BytesIO(b'{"detail":{"error":"sponsored_refused","message":"limit reached"}}')
+                raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, body)
+            if "treg.web.search:free" in url:
+                return self._web_response()
+            if "treg.reddit.search.posts:free" in url:
+                return self._reddit_response()
+            return self._threads_response()
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            items = sources.fetch_treg(self.NOW, self.ENV)
+        self.assertEqual(
+            [item.source for item in items], ["treg:web", "treg:reddit", "treg:threads"]
+        )
+
+    def test_routed_limit_miss_body_is_reported_as_error(self):
+        limit_miss = {
+            "output": {"results": [], "posts": []},
+            "raw": None,
+            "_treg": {
+                "outcome": "miss",
+                "message": "The free providers asked had no answer, and a limit on free calls kept the rest from being asked. Used up for today.",
+            },
+        }
+        with patch.object(sources, "get_json", side_effect=[limit_miss] * 4):
+            with self.assertRaises(RuntimeError) as ctx:
+                sources.fetch_treg(self.NOW, self.ENV)
+        self.assertIn("limit on free calls", str(ctx.exception))
+
+    def test_routed_limit_miss_on_one_endpoint_keeps_other_items(self):
+        limit_miss = {
+            "output": {"results": []},
+            "raw": None,
+            "_treg": {"outcome": "miss", "message": "limit on free calls kept the rest from being asked"},
+        }
+        with patch.object(
+            sources, "get_json", side_effect=[limit_miss, self._x_response(), {"posts": []}, {"posts": []}]
+        ):
+            items = sources.fetch_treg(self.NOW, self.ENV)
+        self.assertEqual([item.source for item in items], ["treg:x"])
+
+    def test_empty_miss_without_limit_message_returns_no_items(self):
+        empty_miss = {"output": {"results": [], "posts": []}, "raw": None, "_treg": {"outcome": "miss"}}
+        with patch.object(sources, "get_json", side_effect=[empty_miss] * 4):
+            items = sources.fetch_treg(self.NOW, self.ENV)
+        self.assertEqual(items, [])
+
+    def test_unknown_json_handled_gracefully(self):
+        with patch.object(sources, "get_json", side_effect=[{"unexpected": True}, "text", None, []]):
+            items = sources.fetch_treg(self.NOW, self.ENV)
+        self.assertEqual(items, [])
+
+    def test_error_body_redacts_token(self):
+        def fake_get_json(url, **kwargs):
+            body = io.BytesIO(b'{"detail":"bad token test-treg-token-123"}')
+            raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, body)
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            with self.assertRaises(RuntimeError) as ctx:
+                sources.fetch_treg(self.NOW, self.ENV)
+        self.assertIn("401", str(ctx.exception))
+        self.assertNotIn("test-treg-token-123", str(ctx.exception))
+
+
 class RegistryTests(unittest.TestCase):
     def test_new_sources_registered(self):
         names = {name for name, _fn, _override in sources.SOURCES}
@@ -1392,17 +1734,19 @@ class RegistryTests(unittest.TestCase):
                 "discourse",
                 "static_pages",
                 "webz",
+                "treg",
             }
             <= names
         )
         self.assertIn(("exa", sources.fetch_exa, None), sources.SOURCES)
         self.assertIn(("webz", sources.fetch_webz, None), sources.SOURCES)
+        self.assertIn(("treg", sources.fetch_treg, None), sources.SOURCES)
         self.assertIn(("github_code", sources.fetch_github_code, None), sources.SOURCES)
         self.assertIn(("discourse", sources.fetch_discourse, None), sources.SOURCES)
         self.assertIn(("static_pages", sources.fetch_static_pages, None), sources.SOURCES)
 
     def test_new_harvest_sources_are_slow(self):
-        self.assertTrue({"github_code", "discourse", "static_pages"} <= run_loop.SLOW_SOURCES)
+        self.assertTrue({"github_code", "discourse", "static_pages", "treg"} <= run_loop.SLOW_SOURCES)
 
 
 if __name__ == "__main__":

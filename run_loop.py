@@ -19,7 +19,11 @@ import wa_state
 logger = logging.getLogger(__name__)
 
 LOOP_PATH = "state/loop.json"
-SLOW_SOURCES = {"github", "github_code", "discourse", "static_pages", "weir", "reddit_oauth", "searx", "webz"}
+SLOW_SOURCES = {"github", "github_code", "discourse", "static_pages", "weir", "reddit_oauth", "searx", "webz", "treg"}
+# Treg free tier: 30 web-search calls/day, 200 social calls/day shared, 350 total/day,
+# 50/hour. 4 calls/run every 3600s = 24 runs/day (96 calls, ~4/hour), under every limit.
+# Override with SOURCE_INTERVAL_SECONDS=treg=<seconds>.
+SOURCE_DEFAULT_INTERVALS = {"treg": 3600.0}
 PENDING_MAX_AGE_SECONDS = 30 * 60
 BACKOFF_BASE_SECONDS = 30.0
 BACKOFF_MAX_SECONDS = 10 * 60.0
@@ -117,6 +121,8 @@ def tick(now: float) -> None:
         last = float(last_run.get(name) or 0)
         if name in overrides:
             interval = overrides[name]
+        elif name in SOURCE_DEFAULT_INTERVALS:
+            interval = SOURCE_DEFAULT_INTERVALS[name]
         elif name in SLOW_SOURCES:
             interval = slow_interval
         else:
