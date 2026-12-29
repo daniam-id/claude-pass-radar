@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import tempfile
@@ -1178,14 +1179,224 @@ class StaticPagesTests(unittest.TestCase):
                 sources.fetch_static_pages(self.NOW, {})
 
 
+class WebzTests(unittest.TestCase):
+    NOW = 1798100520.0
+    ENV = {"WEBZ_API_TOKEN": "test-token-123"}
+
+    def _post(
+        self,
+        title: str = "",
+        text: str = "",
+        url: str = "",
+        author: str = "someone",
+        published: str = "2026-12-29T10:56:00.000+02:00",
+    ) -> dict:
+        return {
+            "uuid": "post-uuid",
+            "title": title,
+            "text": text,
+            "url": url,
+            "author": author,
+            "published": published,
+            "thread": {"site": "example.com"},
+        }
+
+    def _news_response(self) -> dict:
+        return {
+            "posts": [
+                self._post(
+                    title="Free Claude pass",
+                    text="grab https://claude.ai/referral/GNnPjENPvw",
+                    url="https://news.example.com/article",
+                ),
+                self._post(
+                    title="No code here",
+                    text="just chatting",
+                    url="https://news.example.com/other",
+                ),
+            ],
+            "total_results": 2,
+            "balance": 4.64,
+            "cost": 0.02,
+        }
+
+    def _forums_response(self) -> dict:
+        return {
+            "posts": [
+                self._post(
+                    text="pass https://claude.ai/referral/YQ9HGjX_-Q",
+                    url="https://v2ex.com/t/123",
+                ),
+                self._post(
+                    title="claude.ai/referral/h1MpujA-4g",
+                    url="https://r10.net/thread/1",
+                ),
+            ],
+            "total_results": 2,
+            "balance": 4.60,
+            "cost": 0.04,
+        }
+
+    def test_skip_source_when_token_missing(self):
+        for env in ({}, {"WEBZ_API_TOKEN": ""}, {"WEBZ_API_TOKEN": "   "}):
+            with self.assertRaises(sources.SkipSource):
+                sources.fetch_webz(self.NOW, env)
+
+    def test_fetch_webz_requests_two_endpoints_with_bearer(self):
+        calls = []
+
+        def fake_get_json(url, **kwargs):
+            calls.append((url, kwargs))
+            if "/api/news?" in url:
+                return self._news_response()
+            return self._forums_response()
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            items = sources.fetch_webz(self.NOW, self.ENV)
+
+        self.assertEqual(len(calls), 2)
+        parsed = [urllib.parse.urlparse(url) for url, _kwargs in calls]
+        self.assertEqual([p.path for p in parsed], ["/api/news", "/api/forums"])
+        for p in parsed:
+            qs = urllib.parse.parse_qs(p.query)
+            self.assertEqual(qs["q"], ['"claude.ai/referral"'])
+            self.assertEqual(qs["size"], ["10"])
+            self.assertEqual(qs["sort"], ["published"])
+            self.assertEqual(qs["order"], ["desc"])
+        for _url, kwargs in calls:
+            self.assertEqual(kwargs["headers"]["Authorization"], "Bearer test-token-123")
+            self.assertEqual(kwargs["retries"], 0)
+
+        self.assertEqual(
+            [(item.source, item.url) for item in items],
+            [
+                ("webz:news", "https://news.example.com/article"),
+                ("webz:forums", "https://v2ex.com/t/123"),
+                ("webz:forums", "https://r10.net/thread/1"),
+            ],
+        )
+        for item in items:
+            self.assertEqual(item.ts, self.NOW)
+        self.assertEqual(extract_codes(items[2].text), ["h1MpujA-4g"])
+
+    def test_item_text_combines_title_text_and_url_and_uses_discovery_time(self):
+        data = {
+            "posts": [
+                self._post(
+                    title="Free Claude pass",
+                    text="claim now",
+                    url="https://claude.ai/referral/GNnPjENPvw",
+                    published="2026-12-29T10:56:00.000+02:00",
+                )
+            ]
+        }
+        with patch.object(sources, "get_json", side_effect=[data, {"posts": []}]):
+            items = sources.fetch_webz(self.NOW, self.ENV)
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertIn("Free Claude pass", item.text)
+        self.assertIn("claim now", item.text)
+        self.assertIn("https://claude.ai/referral/GNnPjENPvw", item.text)
+        self.assertEqual(item.ts, self.NOW)
+        self.assertEqual(item.url, "https://claude.ai/referral/GNnPjENPvw")
+        self.assertEqual(extract_codes(item.text), ["GNnPjENPvw"])
+
+    def test_posts_without_codes_produce_no_item(self):
+        data = {"posts": [self._post(title="no links", text="nothing", url="https://e.com/x")]}
+        with patch.object(sources, "get_json", side_effect=[data, data]):
+            items = sources.fetch_webz(self.NOW, self.ENV)
+        self.assertEqual(items, [])
+
+    def test_partial_failure_keeps_other_endpoint_items(self):
+        def fake_get_json(url, **kwargs):
+            if "/api/news?" in url:
+                raise http_error(url, 500)
+            return self._forums_response()
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            items = sources.fetch_webz(self.NOW, self.ENV)
+        self.assertEqual([item.source for item in items], ["webz:forums", "webz:forums"])
+
+    def test_all_endpoints_fail_raises_runtime_error_without_token(self):
+        def fake_get_json(url, **kwargs):
+            raise http_error(url, 500)
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            with self.assertRaises(RuntimeError) as ctx:
+                sources.fetch_webz(self.NOW, self.ENV)
+        self.assertIn("news", str(ctx.exception))
+        self.assertIn("forums", str(ctx.exception))
+        self.assertNotIn("test-token-123", str(ctx.exception))
+
+    def test_401_unauthorized_raises_runtime_error_with_status(self):
+        def fake_get_json(url, **kwargs):
+            raise http_error(url, 401)
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            with self.assertRaises(RuntimeError) as ctx:
+                sources.fetch_webz(self.NOW, self.ENV)
+        self.assertIn("401", str(ctx.exception))
+        self.assertNotIn("test-token-123", str(ctx.exception))
+
+    def test_401_on_one_endpoint_still_returns_other_items(self):
+        def fake_get_json(url, **kwargs):
+            if "/api/news?" in url:
+                raise http_error(url, 401)
+            return self._forums_response()
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            items = sources.fetch_webz(self.NOW, self.ENV)
+        self.assertEqual(len(items), 2)
+
+    def test_429_on_both_endpoints_raises_runtime_error_with_status(self):
+        def fake_get_json(url, **kwargs):
+            raise http_error(url, 429)
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            with self.assertRaises(RuntimeError) as ctx:
+                sources.fetch_webz(self.NOW, self.ENV)
+        self.assertIn("429", str(ctx.exception))
+
+    def test_429_on_one_endpoint_still_returns_other_items(self):
+        def fake_get_json(url, **kwargs):
+            if "/api/forums?" in url:
+                raise http_error(url, 429)
+            return self._news_response()
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            items = sources.fetch_webz(self.NOW, self.ENV)
+        self.assertEqual([item.source for item in items], ["webz:news"])
+
+    def test_error_body_redacts_token(self):
+        def fake_get_json(url, **kwargs):
+            body = io.BytesIO(b'{"detail":"bad token test-token-123"}')
+            raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, body)
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            with self.assertRaises(RuntimeError) as ctx:
+                sources.fetch_webz(self.NOW, self.ENV)
+        self.assertIn("401", str(ctx.exception))
+        self.assertNotIn("test-token-123", str(ctx.exception))
+
+
 class RegistryTests(unittest.TestCase):
     def test_new_sources_registered(self):
         names = {name for name, _fn, _override in sources.SOURCES}
         self.assertTrue(
-            {"telegram_embed", "bing", "youtube", "exa", "github_code", "discourse", "static_pages"}
+            {
+                "telegram_embed",
+                "bing",
+                "youtube",
+                "exa",
+                "github_code",
+                "discourse",
+                "static_pages",
+                "webz",
+            }
             <= names
         )
         self.assertIn(("exa", sources.fetch_exa, None), sources.SOURCES)
+        self.assertIn(("webz", sources.fetch_webz, None), sources.SOURCES)
         self.assertIn(("github_code", sources.fetch_github_code, None), sources.SOURCES)
         self.assertIn(("discourse", sources.fetch_discourse, None), sources.SOURCES)
         self.assertIn(("static_pages", sources.fetch_static_pages, None), sources.SOURCES)

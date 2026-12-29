@@ -234,6 +234,25 @@ class RunLoopTests(unittest.TestCase):
         self.assertEqual(set(loop["last_run"]), expected)
         self.assertTrue(all(v == self.NOW for v in loop["last_run"].values()))
 
+    def test_webz_is_slow_and_1800_override_respected(self):
+        self.assertIn("webz", run_loop.SLOW_SOURCES)
+        self._tick(self.NOW)
+        scan, _ = self._tick(self.NOW + 60)
+        only = set(scan.call_args.args[0].only.split(","))
+        self.assertNotIn("webz", only)
+        with patch.dict(
+            os.environ, {"SOURCE_INTERVAL_SECONDS": "webz=1800"}, clear=False
+        ):
+            scan2, _ = self._tick(self.NOW + 300)
+            only2 = set(scan2.call_args.args[0].only.split(","))
+            self.assertNotIn("webz", only2)
+            scan3, _ = self._tick(self.NOW + 1799)
+            only3 = set(scan3.call_args.args[0].only.split(","))
+            self.assertNotIn("webz", only3)
+            scan4, _ = self._tick(self.NOW + 1800)
+            only4 = set(scan4.call_args.args[0].only.split(","))
+            self.assertIn("webz", only4)
+
     def test_slow_sources_throttled_for_300_seconds(self):
         self._tick(self.NOW)
         scan, _ = self._tick(self.NOW + 60)

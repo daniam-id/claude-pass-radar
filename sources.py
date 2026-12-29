@@ -1753,6 +1753,98 @@ def fetch_static_pages(now: float, env: Mapping[str, str]) -> list[Item]:
 
 
 # --------------------------------------------------------------------------- #
+# 20. Webz.io news + forums search API (optional; configured via WEBZ_API_TOKEN)
+# --------------------------------------------------------------------------- #
+
+WEBZ_API_BASE = "https://api.webz.io/api"
+WEBZ_QUERY = '"claude.ai/referral"'
+WEBZ_ENDPOINTS = (("news", "webz:news"), ("forums", "webz:forums"))
+WEBZ_PAGE_SIZE = 10
+
+
+def _webz_url(endpoint: str) -> str:
+    params = urllib.parse.urlencode(
+        {
+            "q": WEBZ_QUERY,
+            "size": WEBZ_PAGE_SIZE,
+            "sort": "published",
+            "order": "desc",
+        }
+    )
+    return f"{WEBZ_API_BASE}/{endpoint}?{params}"
+
+
+def parse_webz_posts(data: Any, source: str, now: float) -> list[Item]:
+    items: list[Item] = []
+    for post in (data or {}).get("posts") or []:
+        if not isinstance(post, dict):
+            continue
+        title = str(post.get("title") or "")
+        text = str(post.get("text") or "")
+        url = str(post.get("url") or "")
+        combined = "\n".join(part for part in (title, text, url) if part)
+        snippet = _code_snippet_text(combined) if combined else ""
+        if not snippet:
+            continue
+        items.append(
+            Item(
+                source=source,
+                text=snippet,
+                ts=now,
+                url=url,
+                author=str(post.get("author") or ""),
+            )
+        )
+    return items
+
+
+def _webz_error(endpoint: str, exc: Exception, token: str) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        message = f"{endpoint}: HTTP {exc.code}"
+        try:
+            detail = exc.read().decode("utf-8", "replace").strip()
+        except Exception:  # noqa: BLE001 - error body is best effort
+            detail = ""
+        finally:
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if detail:
+            message = f"{message} {detail[:160]}"
+    else:
+        message = f"{endpoint}: {type(exc).__name__}: {exc}"
+    return message.replace(token, "***")
+
+
+def fetch_webz(now: float, env: Mapping[str, str]) -> list[Item]:
+    token = env.get("WEBZ_API_TOKEN", "").strip()
+    if not token:
+        raise SkipSource("WEBZ_API_TOKEN not set")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+    }
+    items: list[Item] = []
+    errors: list[str] = []
+    for endpoint, source in WEBZ_ENDPOINTS:
+        try:
+            data = get_json(
+                _webz_url(endpoint),
+                timeout=30,
+                headers=headers,
+                retries=0,
+            )
+        except Exception as exc:  # noqa: BLE001 - keep the other endpoint's items
+            errors.append(_webz_error(endpoint, exc, token))
+            continue
+        items.extend(parse_webz_posts(data, source, now))
+    if not items and errors:
+        raise RuntimeError("; ".join(errors[:2]))
+    return items
+
+
+# --------------------------------------------------------------------------- #
 # Registry: (name, fetcher, max_age_minutes override or None)
 # --------------------------------------------------------------------------- #
 
@@ -1781,4 +1873,5 @@ SOURCES: list[tuple[str, SourceFn, float | None]] = [
     ("static_pages", fetch_static_pages, None),
     ("youtube", fetch_youtube, None),
     ("exa", fetch_exa, None),
+    ("webz", fetch_webz, None),
 ]
