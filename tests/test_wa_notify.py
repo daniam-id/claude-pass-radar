@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import io
 import os
 import tempfile
@@ -236,6 +237,121 @@ class RadarNotifierWiringTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         send_fresh.assert_not_called()
         self.assertIn("state", saved)
+
+
+class RadarSeenAndVerifyCapTests(unittest.TestCase):
+    NOW = 1798100520.0
+
+    def setUp(self):
+        self.state = {"seen": {}, "weir_last_run": 0}
+        self.verify_calls = []
+
+    def _items(self, codes):
+        return [
+            Item("hackernews", f"https://claude.ai/referral/{code}", self.NOW - 10 - i)
+            for i, code in enumerate(codes)
+        ]
+
+    def _scan(self, items, statuses, env=None):
+        args = argparse.Namespace(dry_run=False, only="hackernews", max_age=None)
+
+        def fake_load():
+            return copy.deepcopy(self.state)
+
+        def fake_save(state, path=None, now=None):
+            self.state = copy.deepcopy(state)
+
+        def fake_verify(code):
+            self.verify_calls.append(code)
+            return statuses[code]
+
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            io.StringIO()
+        ), patch.object(
+            radar.sources,
+            "SOURCES",
+            [("hackernews", lambda now, env: items, None)],
+        ), patch.object(
+            radar, "verify_code", side_effect=fake_verify
+        ), patch.object(
+            radar, "load_state", side_effect=fake_load
+        ), patch.object(
+            radar, "save_state", side_effect=fake_save
+        ), patch.object(
+            radar, "write_output"
+        ), patch.object(
+            radar, "write_step_summary"
+        ), patch.object(
+            radar.time, "time", return_value=self.NOW
+        ), patch.dict(os.environ, env or {}, clear=True):
+            return radar.run_scan(args)
+
+    def test_unverified_not_marked_seen_and_retried(self):
+        items = self._items(["AbCdEf1234"])
+        self._scan(items, {"AbCdEf1234": "unverified"})
+        self.assertEqual(self.verify_calls, ["AbCdEf1234"])
+        self.assertNotIn("AbCdEf1234", self.state["seen"])
+
+        self._scan(items, {"AbCdEf1234": "valid"})
+        self.assertEqual(self.verify_calls, ["AbCdEf1234", "AbCdEf1234"])
+        self.assertIn("AbCdEf1234", self.state["seen"])
+
+    def test_valid_and_invalid_marked_seen(self):
+        items = self._items(["AbCdEf1234", "QwErTy9876"])
+        self._scan(items, {"AbCdEf1234": "valid", "QwErTy9876": "invalid"})
+        self.assertEqual(set(self.state["seen"]), {"AbCdEf1234", "QwErTy9876"})
+        self.assertEqual(self.state["seen"]["AbCdEf1234"]["source"], "hackernews")
+
+    def test_verify_cap_drains_burst_across_ticks_without_loss(self):
+        codes = [f"AbCdEf{i:04d}" for i in range(1, 6)]
+        items = self._items(codes)
+        statuses = {
+            code: ("valid" if i % 2 == 0 else "invalid") for i, code in enumerate(codes)
+        }
+        for expected, expected_seen in (
+            (codes[:2], 2),
+            (codes[2:4], 4),
+            (codes[4:], 5),
+        ):
+            self.verify_calls.clear()
+            rc = self._scan(items, statuses, {"VERIFY_MAX_PER_SCAN": "2"})
+            self.assertEqual(rc, 0)
+            self.assertEqual(self.verify_calls, expected)
+            self.assertEqual(len(self.state["seen"]), expected_seen)
+        self.assertEqual(set(self.state["seen"]), set(codes))
+
+    def test_unverified_retry_does_not_starve_burst(self):
+        codes = [f"AbCdEf{i:04d}" for i in range(1, 5)]
+        items = self._items(codes)
+        statuses = {
+            codes[0]: "unverified",
+            codes[1]: "invalid",
+            codes[2]: "valid",
+            codes[3]: "invalid",
+        }
+        self._scan(items, statuses, {"VERIFY_MAX_PER_SCAN": "2"})
+        self.assertEqual(self.verify_calls, [codes[0], codes[1]])
+        self.assertEqual(set(self.state["seen"]), {codes[1]})
+
+        self.verify_calls.clear()
+        self._scan(items, statuses, {"VERIFY_MAX_PER_SCAN": "2"})
+        self.assertEqual(self.verify_calls, [codes[0], codes[2]])
+        self.assertEqual(set(self.state["seen"]), {codes[1], codes[2]})
+
+        self.verify_calls.clear()
+        statuses[codes[0]] = "valid"
+        self._scan(items, statuses, {"VERIFY_MAX_PER_SCAN": "2"})
+        self.assertEqual(self.verify_calls, [codes[0], codes[3]])
+        self.assertEqual(set(self.state["seen"]), set(codes))
+
+    def test_default_verify_cap_is_bounded(self):
+        codes = [f"AbCdEf{i:04d}" for i in range(1, 16)]
+        items = self._items(codes)
+        statuses = {code: "invalid" for code in codes}
+        self._scan(items, statuses, {})
+        self.assertEqual(len(self.verify_calls), radar.DEFAULT_VERIFY_MAX_PER_SCAN)
+        self.assertEqual(len(self.verify_calls), 10)
+        self.assertEqual(set(self.state["seen"]), set(codes[:10]))
 
 
 if __name__ == "__main__":
