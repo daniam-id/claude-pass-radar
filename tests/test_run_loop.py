@@ -7,7 +7,10 @@ import io
 import logging
 import os
 import tempfile
+import time
 import unittest
+import urllib.error
+from email.utils import formatdate
 from unittest.mock import patch
 
 import radar
@@ -54,6 +57,47 @@ class RunLoopTests(unittest.TestCase):
         ) as rc:
             run_loop.tick(now)
         return scan, rc
+
+    def _only_source_env(self, *names):
+        keep = set(names)
+        disabled = ",".join(
+            name for name, _fn, _override in sources.SOURCES if name not in keep
+        )
+        return patch.dict(
+            os.environ,
+            {
+                "DISABLED_SOURCES": disabled,
+                "SOURCE_INTERVAL_SECONDS": "directory=5",
+            },
+            clear=False,
+        )
+
+    def _result_scan(self, result):
+        def fake_run_scan(args):
+            args.source_results["directory"] = dict(result)
+            return 0
+
+        return fake_run_scan
+
+    def _tick_with_source(self, fetch, at):
+        with self._only_source_env("directory"), patch.object(
+            sources, "SOURCES", [("directory", fetch, None)]
+        ), patch.object(
+            radar, "load_state", return_value={"seen": {}, "weir_last_run": 0}
+        ), patch.object(
+            radar, "save_state"
+        ), patch.object(
+            radar, "write_output"
+        ), patch.object(
+            radar, "write_step_summary"
+        ), patch.object(
+            wa_recheck, "recheck"
+        ), contextlib.redirect_stdout(
+            io.StringIO()
+        ), contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            run_loop.tick(at)
 
     def test_old_pending_entry_discarded(self):
         wa_state.save(
@@ -557,6 +601,117 @@ class RunLoopTests(unittest.TestCase):
 
         self._tick(run_scan=fake_run_scan)
         self.assertEqual(seen, {})
+
+    def test_failing_source_escalates_backoff_to_cap(self):
+        fail = self._result_scan({"ok": False, "retry_after": None})
+        delays = [30, 60, 120, 240, 480, 600, 600]
+        with self._only_source_env("directory"):
+            t = self.NOW
+            for delay in delays:
+                scan, _ = self._tick(t, run_scan=fail)
+                scan.assert_called_once()
+                self.assertEqual(scan.call_args.args[0].only, "directory")
+                early, _ = self._tick(t + delay - 1, run_scan=fail)
+                early.assert_not_called()
+                t += delay
+
+    def test_success_resets_backoff(self):
+        fail = self._result_scan({"ok": False, "retry_after": None})
+        ok = self._result_scan({"ok": True})
+        with self._only_source_env("directory"):
+            self._tick(self.NOW, run_scan=fail)
+            scan, _ = self._tick(self.NOW + 30, run_scan=fail)
+            scan.assert_called_once()
+            scan, _ = self._tick(self.NOW + 90, run_scan=ok)
+            scan.assert_called_once()
+            scan, _ = self._tick(self.NOW + 95, run_scan=fail)
+            scan.assert_called_once()
+            early, _ = self._tick(self.NOW + 124, run_scan=fail)
+            early.assert_not_called()
+            again, _ = self._tick(self.NOW + 125, run_scan=fail)
+            again.assert_called_once()
+
+    def test_retry_after_honored(self):
+        fail = self._result_scan({"ok": False, "retry_after": 120})
+        with self._only_source_env("directory"):
+            scan, _ = self._tick(self.NOW, run_scan=fail)
+            scan.assert_called_once()
+            early, _ = self._tick(self.NOW + 119, run_scan=fail)
+            early.assert_not_called()
+            retry, _ = self._tick(self.NOW + 120, run_scan=fail)
+            retry.assert_called_once()
+
+    def test_http_429_retry_after_flows_from_run_scan_to_backoff(self):
+        calls = []
+
+        def failing(now, env):
+            calls.append(now)
+            raise urllib.error.HTTPError(
+                "https://example.invalid/passes",
+                429,
+                "Too Many Requests",
+                {"Retry-After": "45"},
+                None,
+            )
+
+        self._tick_with_source(failing, self.NOW)
+        self.assertEqual(len(calls), 1)
+        self._tick_with_source(failing, self.NOW + 44)
+        self.assertEqual(len(calls), 1)
+        self._tick_with_source(failing, self.NOW + 45)
+        self.assertEqual(len(calls), 2)
+
+    def test_http_429_retry_after_http_date_honored(self):
+        calls = []
+
+        def failing(now, env):
+            calls.append(now)
+            raise urllib.error.HTTPError(
+                "https://example.invalid/passes",
+                429,
+                "Too Many Requests",
+                {"Retry-After": formatdate(time.time() + 60, usegmt=True)},
+                None,
+            )
+
+        self._tick_with_source(failing, self.NOW)
+        self.assertEqual(len(calls), 1)
+        self._tick_with_source(failing, self.NOW + 30)
+        self.assertEqual(len(calls), 1)
+        self._tick_with_source(failing, self.NOW + 65)
+        self.assertEqual(len(calls), 2)
+
+    def test_generic_fetch_error_backs_off_without_retry_after(self):
+        calls = []
+
+        def failing(now, env):
+            calls.append(now)
+            raise TimeoutError("timed out")
+
+        self._tick_with_source(failing, self.NOW)
+        self.assertEqual(len(calls), 1)
+        self._tick_with_source(failing, self.NOW + 29)
+        self.assertEqual(len(calls), 1)
+        self._tick_with_source(failing, self.NOW + 30)
+        self.assertEqual(len(calls), 2)
+
+    def test_successful_scan_reports_ok_and_clears_backoff(self):
+        wa_state.save(
+            self.loop_path,
+            {
+                "last_run": {"directory": self.NOW},
+                "source_backoff": {
+                    "directory": {"failures": 3, "until": self.NOW + 100}
+                },
+            },
+        )
+
+        def ok(now, env):
+            return []
+
+        self._tick_with_source(ok, self.NOW + 100)
+        loop = wa_state.load(self.loop_path)
+        self.assertNotIn("source_backoff", loop)
 
 
 if __name__ == "__main__":
