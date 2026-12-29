@@ -21,6 +21,23 @@ logger = logging.getLogger(__name__)
 LOOP_PATH = "state/loop.json"
 SLOW_SOURCES = {"github", "github_code", "discourse", "static_pages", "weir", "reddit_oauth", "searx"}
 PENDING_MAX_AGE_SECONDS = 30 * 60
+BACKOFF_BASE_SECONDS = 30.0
+BACKOFF_MAX_SECONDS = 10 * 60.0
+
+
+def _update_backoff(backoff: dict, results: dict, now: float) -> None:
+    for name, result in results.items():
+        if result.get("ok"):
+            backoff.pop(name, None)
+            continue
+        if result.get("ok") is not False:
+            continue
+        failures = min(int((backoff.get(name) or {}).get("failures") or 0) + 1, 16)
+        delay = min(BACKOFF_MAX_SECONDS, BACKOFF_BASE_SECONDS * 2 ** (failures - 1))
+        retry_after = result.get("retry_after")
+        if retry_after and float(retry_after) > delay:
+            delay = float(retry_after)
+        backoff[name] = {"failures": failures, "until": now + delay}
 
 
 def _source_intervals() -> dict[str, float]:
@@ -80,6 +97,8 @@ def tick(now: float) -> None:
 
     loop_state = wa_state.load(LOOP_PATH)
     last_run = loop_state.get("last_run") or {}
+    raw_backoff = loop_state.get("source_backoff")
+    backoff = raw_backoff if isinstance(raw_backoff, dict) else {}
     scan_interval = float(os.environ.get("SCAN_INTERVAL_SECONDS") or 60)
     slow_interval = float(os.environ.get("SLOW_SOURCE_INTERVAL_SECONDS") or 300)
     disabled = {
@@ -92,6 +111,9 @@ def tick(now: float) -> None:
     for name, _fn, _override in sources.SOURCES:
         if name in disabled:
             continue
+        entry = backoff.get(name)
+        if isinstance(entry, dict) and now < float(entry.get("until") or 0):
+            continue
         last = float(last_run.get(name) or 0)
         if name in overrides:
             interval = overrides[name]
@@ -102,10 +124,23 @@ def tick(now: float) -> None:
         if now - last >= interval:
             due.append(name)
     if due:
-        radar.run_scan(argparse.Namespace(dry_run=False, only=",".join(due), max_age=None))
+        results: dict[str, dict] = {}
+        radar.run_scan(
+            argparse.Namespace(
+                dry_run=False,
+                only=",".join(due),
+                max_age=None,
+                source_results=results,
+            )
+        )
         for name in due:
             last_run[name] = now
+        _update_backoff(backoff, results, now)
         loop_state["last_run"] = last_run
+        if backoff:
+            loop_state["source_backoff"] = backoff
+        else:
+            loop_state.pop("source_backoff", None)
         wa_state.save(LOOP_PATH, loop_state)
 
     sent = wa_state.load(wa_state.SENT_PATH)
