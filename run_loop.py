@@ -19,7 +19,7 @@ import wa_state
 logger = logging.getLogger(__name__)
 
 LOOP_PATH = "state/loop.json"
-SLOW_SOURCES = {"github", "weir", "reddit_oauth", "searx"}
+SLOW_SOURCES = {"github", "github_code", "discourse", "static_pages", "weir", "reddit_oauth", "searx"}
 PENDING_MAX_AGE_SECONDS = 30 * 60
 
 
