@@ -26,6 +26,7 @@ import wa_notify
 from extract import Item, clean_text, code_snippet, extract_codes
 
 DEFAULT_MAX_AGE_MINUTES = 30.0
+DEFAULT_VERIFY_MAX_PER_SCAN = 10
 DEFAULT_OVERRIDES = {"directory": 24 * 60.0, "rss": 90.0, "news_rss": 180.0}
 STATE_PATH = os.environ.get("STATE_PATH", "state/seen.json")
 OUT_PATH = os.environ.get("OUT_PATH", "out/findings.json")
@@ -433,10 +434,12 @@ def run_scan(args: argparse.Namespace) -> int:
     fresh = [c for c in candidates.values() if c["code"] not in seen]
     fresh.sort(key=lambda c: c["ts"], reverse=True)
 
-    if env.get("VERIFY_LINKS", "1") != "0" and fresh:
+    verify_cap = max(0, int(env.get("VERIFY_MAX_PER_SCAN") or DEFAULT_VERIFY_MAX_PER_SCAN))
+    to_verify = fresh[:verify_cap]
+    if env.get("VERIFY_LINKS", "1") != "0" and to_verify:
         with ThreadPoolExecutor(max_workers=int(env.get("VERIFY_WORKERS") or 4)) as pool:
-            statuses = list(pool.map(verify_code, [c["code"] for c in fresh]))
-        for cand, status in zip(fresh, statuses):
+            statuses = list(pool.map(verify_code, [c["code"] for c in to_verify]))
+        for cand, status in zip(to_verify, statuses):
             cand["status"] = status
     else:
         for cand in fresh:
@@ -507,6 +510,8 @@ def run_scan(args: argparse.Namespace) -> int:
     if delivered:
         seen_map = state.setdefault("seen", {})
         for c in fresh:
+            if c.get("status") not in ("valid", "invalid"):
+                continue
             seen_map[c["code"]] = {
                 "first_seen": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(c["ts"])),
                 "first_seen_ts": c["ts"],
