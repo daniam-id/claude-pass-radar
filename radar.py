@@ -6,6 +6,7 @@ import argparse
 import glob
 import html
 import json
+import math
 import os
 import re
 import shutil
@@ -16,6 +17,8 @@ import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Mapping
 
 import sources
@@ -326,6 +329,29 @@ def write_output(payload: dict[str, Any], path: str = OUT_PATH) -> None:
 # Scan command
 # --------------------------------------------------------------------------- #
 
+def _retry_after_seconds(exc: Exception) -> float | None:
+    headers = getattr(exc, "headers", None)
+    if headers is None or not hasattr(headers, "get"):
+        return None
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if not raw:
+        return None
+    raw = str(raw).strip()
+    try:
+        seconds = float(raw)
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(raw)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        seconds = dt.timestamp() - time.time()
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return seconds
+
+
 def run_scan(args: argparse.Namespace) -> int:
     env = os.environ
     now = time.time()
@@ -356,29 +382,42 @@ def run_scan(args: argparse.Namespace) -> int:
 
     health: dict[str, dict[str, Any]] = {}
     all_items: list[Item] = []
+    source_results = getattr(args, "source_results", None)
 
-    def call(name: str, fn: sources.SourceFn) -> tuple[str, list[Item] | None, str | None, bool]:
+    def call(
+        name: str, fn: sources.SourceFn
+    ) -> tuple[str, list[Item] | None, str | None, bool, float | None]:
         if name == "weir" and weir_key and not weir_due:
-            return name, None, "throttled (WEIR_MIN_INTERVAL_SECONDS)", True
+            return name, None, "throttled (WEIR_MIN_INTERVAL_SECONDS)", True, None
         try:
-            return name, fn(now, env), None, False
+            return name, fn(now, env), None, False, None
         except sources.SkipSource as exc:
-            return name, None, f"skipped: {exc}", True
+            return name, None, f"skipped: {exc}", True, None
         except Exception as exc:  # noqa: BLE001
-            return name, None, f"{type(exc).__name__}: {str(exc)[:180]}", False
+            return (
+                name,
+                None,
+                f"{type(exc).__name__}: {str(exc)[:180]}",
+                False,
+                _retry_after_seconds(exc),
+            )
 
     workers = int(env.get("SOURCE_WORKERS") or 8)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(call, name, fn) for name, fn in selected]
         for fut in as_completed(futures):
-            name, items, err, skipped = fut.result()
+            name, items, err, skipped, retry_after = fut.result()
             if err:
                 health[name] = {"skipped": err} if skipped else {"error": err}
                 if not skipped:
                     print(f"[source] {name}: ERROR {err}")
+                    if source_results is not None:
+                        source_results[name] = {"ok": False, "retry_after": retry_after}
                 continue
             all_items.extend(items or [])
             health[name] = {"items": len(items or [])}
+            if source_results is not None:
+                source_results[name] = {"ok": True}
             print(f"[source] {name}: {len(items or [])} items")
 
     failed = [n for n, h in health.items() if "error" in h]
