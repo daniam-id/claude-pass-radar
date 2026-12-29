@@ -84,6 +84,11 @@ class BuildStatusTests(unittest.TestCase):
         self.assertEqual(status["waha"]["status"], "WORKING")
         self.assertEqual(status["service"]["uptime_seconds"], 3600)
 
+    def test_treg_due_in_uses_3600_second_default(self):
+        _write(os.path.join(self.state_dir, "loop.json"), {"last_run": {"treg": NOW - 100}})
+        status = self._status()
+        self.assertEqual(status["loop"]["due_in"]["treg"], 3500)
+
     def test_corrupt_files_return_empty_values(self):
         _write(os.path.join(self.state_dir, "sent.json"), "{not json")
         _write(os.path.join(self.state_dir, "pending.json"), "[1, 2, 3]")

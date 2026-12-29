@@ -1845,6 +1845,300 @@ def fetch_webz(now: float, env: Mapping[str, str]) -> list[Item]:
 
 
 # --------------------------------------------------------------------------- #
+# 21. Treg API gateway (optional; configured via TREG_API_TOKEN)
+# --------------------------------------------------------------------------- #
+
+# Free-tier limits (treg.to/free FAQ): 350 free calls/day per team (~10,500 per
+# 30 days), 50/hour across all tools, web tools 30/day per endpoint, social
+# tools 200/day shared. Daily limits reset 00:00 UTC. Free calls stop at their
+# limit and never become paid calls. Four calls per run every 3600s is 24
+# runs/day: 24 web-search (limit 30), 72 social (limit 200), 96 total (~4/hour
+# vs 50/hour, 96 vs 350/day).
+TREG_API_BASE = "https://treg.to/call"
+TREG_QUERY = '"claude.ai/referral"'
+TREG_TIMEOUT = 30
+TREG_ENDPOINTS: tuple[tuple[str, str, str, str], ...] = (
+    ("treg:web", "treg.web.search:free", "results", "POST"),
+    ("treg:x", "treg.x.search.posts:free", "posts", "POST"),
+    ("treg:reddit", "treg.reddit.search.posts:free", "posts", "POST"),
+    ("treg:threads", "scrapecreators.v1-threads-search:free", "posts", "GET"),
+)
+_TREG_TITLE_KEYS = ("title", "name", "headline")
+_TREG_TEXT_KEYS = (
+    "snippet",
+    "description",
+    "content",
+    "text",
+    "full_text",
+    "caption",
+    "summary",
+    "excerpt",
+    "excerpts",
+    "body",
+    "selftext",
+    "highlights",
+    "note",
+    "entities",
+    "urls",
+)
+_TREG_URL_KEYS = ("url", "link", "permalink", "href", "source_url", "post_url", "tweet_url")
+_TREG_AUTHOR_KEYS = (
+    "author",
+    "author_name",
+    "authorName",
+    "authorUsername",
+    "username",
+    "screen_name",
+    "handle",
+    "user",
+)
+
+
+def _treg_value_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        return "\n".join(part for part in (_treg_value_text(v) for v in value) if part)
+    if isinstance(value, dict):
+        parts = []
+        for key in (
+            "text",
+            "title",
+            "snippet",
+            "description",
+            "content",
+            "url",
+            "link",
+            "expanded_url",
+            "unwound_url",
+            "name",
+        ):
+            if key in value:
+                part = _treg_value_text(value[key])
+                if part:
+                    parts.append(part)
+        if parts:
+            return "\n".join(parts)
+        return "\n".join(
+            part for part in (_treg_value_text(v) for v in value.values() if isinstance(v, str)) if part
+        )
+    return ""
+
+
+def _treg_row_url(row: Any) -> str:
+    if not isinstance(row, dict):
+        return ""
+    for key in _TREG_URL_KEYS:
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    user = row.get("user")
+    if isinstance(user, dict):
+        username = user.get("username")
+        code = row.get("code")
+        if isinstance(username, str) and username.strip() and isinstance(code, str) and code.strip():
+            return f"https://www.threads.net/@{username.strip()}/post/{code.strip()}"
+    return ""
+
+
+def _treg_row_author(row: Any) -> str:
+    if not isinstance(row, dict):
+        return ""
+    for key in _TREG_AUTHOR_KEYS:
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, dict):
+            for sub in ("username", "screen_name", "name", "handle"):
+                subval = value.get(sub)
+                if isinstance(subval, str) and subval.strip():
+                    return subval.strip()
+    return ""
+
+
+def _treg_row_text(row: Any) -> str:
+    if isinstance(row, str):
+        return row.strip()
+    if not isinstance(row, dict):
+        return ""
+    parts: list[str] = []
+    for keys in (_TREG_TITLE_KEYS, _TREG_TEXT_KEYS, _TREG_URL_KEYS):
+        for key in keys:
+            if key in row:
+                value = _treg_value_text(row[key])
+                if value:
+                    parts.append(value)
+    url = _treg_row_url(row)
+    if url and url not in parts:
+        parts.append(url)
+    combined = "\n".join(parts)
+    if extract_codes(combined):
+        return combined
+    try:
+        return json.dumps(row, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return combined
+
+
+def _treg_rows(data: Any, field: str) -> list[Any]:
+    if isinstance(data, list):
+        return data
+    if not isinstance(data, dict):
+        return []
+    candidates: list[Any] = []
+    for wrapper in ("output", "data", "raw"):
+        inner = data.get(wrapper)
+        if isinstance(inner, (dict, list)):
+            candidates.append(inner)
+    candidates.append(data)
+    keys = (field, "results", "posts", "rows", "items", "edges", "tweets", "articles", "data")
+    for obj in candidates:
+        if isinstance(obj, list):
+            if obj and isinstance(obj[0], dict):
+                return obj
+            continue
+        if not isinstance(obj, dict):
+            continue
+        for key in keys:
+            rows = obj.get(key)
+            if isinstance(rows, list):
+                return rows
+    return []
+
+
+def _treg_items(rows: list[Any], source: str, now: float) -> list[Item]:
+    items: list[Item] = []
+    for row in rows:
+        text = _treg_row_text(row)
+        if not text:
+            continue
+        snippet = _code_snippet_text(text)
+        if not snippet:
+            continue
+        items.append(
+            Item(
+                source=source,
+                text=snippet,
+                ts=now,
+                url=_treg_row_url(row),
+                author=_treg_row_author(row),
+            )
+        )
+    return items
+
+
+def _treg_body_error(data: Any) -> str:
+    if not isinstance(data, dict):
+        return ""
+    detail = data.get("detail")
+    if isinstance(detail, dict):
+        error = detail.get("error")
+        message = detail.get("message")
+        if error or message:
+            return " ".join(str(part) for part in (error, message) if part)
+    if isinstance(detail, str) and detail.strip():
+        return detail.strip()
+    for key in ("error", "message"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, dict) and value:
+            return json.dumps(value, ensure_ascii=False)[:200]
+    if data.get("success") is False:
+        return "success=false"
+    meta = data.get("_treg")
+    if isinstance(meta, dict):
+        message = meta.get("message")
+        if isinstance(message, str) and message.strip():
+            return message.strip()
+        if meta.get("outcome") == "error":
+            return "treg outcome error"
+    return ""
+
+
+def _treg_error(endpoint: str, exc: Exception, token: str) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        message = f"{endpoint}: HTTP {exc.code}"
+        detail = ""
+        try:
+            raw = exc.read()
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", "replace")
+            if raw:
+                raw = str(raw).strip()
+                try:
+                    payload = json.loads(raw)
+                except ValueError:
+                    payload = None
+                if isinstance(payload, dict):
+                    info = payload.get("detail") if isinstance(payload.get("detail"), dict) else payload
+                    parts = [
+                        str(info.get("error") or ""),
+                        str(info.get("message") or payload.get("message") or ""),
+                    ]
+                    detail = " ".join(part for part in parts if part) or raw
+                else:
+                    detail = raw
+        except Exception:  # noqa: BLE001 - error body is best effort
+            detail = ""
+        finally:
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if detail:
+            message = f"{message} {detail[:200]}"
+        headers = getattr(exc, "headers", None)
+        if headers is not None and hasattr(headers, "get"):
+            retry_after = headers.get("Retry-After")
+            if retry_after:
+                message = f"{message} (retry-after {retry_after})"
+    else:
+        message = f"{endpoint}: {type(exc).__name__}: {exc}"
+    return message.replace(token, "***")
+
+
+def fetch_treg(now: float, env: Mapping[str, str]) -> list[Item]:
+    token = env.get("TREG_API_TOKEN", "").strip()
+    if not token:
+        raise SkipSource("TREG_API_TOKEN not set")
+    base_headers = {
+        "X-Treg-Token": token,
+        "Accept": "application/json",
+    }
+    items: list[Item] = []
+    errors: list[str] = []
+    for source, tool_id, field, method in TREG_ENDPOINTS:
+        url = f"{TREG_API_BASE}/{tool_id}"
+        headers = dict(base_headers)
+        kwargs: dict[str, Any] = {
+            "timeout": TREG_TIMEOUT,
+            "headers": headers,
+            "retries": 0,
+        }
+        if method == "GET":
+            url = f"{url}?{urllib.parse.urlencode({'query': TREG_QUERY})}"
+        else:
+            kwargs["method"] = "POST"
+            kwargs["data"] = json.dumps({"q": TREG_QUERY}).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        try:
+            data = get_json(url, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - keep the other endpoints' items
+            errors.append(_treg_error(source, exc, token))
+            continue
+        rows = _treg_rows(data, field)
+        items.extend(_treg_items(rows, source, now))
+        if not rows:
+            detail = _treg_body_error(data)
+            if detail:
+                errors.append(f"{source}: {detail}".replace(token, "***"))
+    if not items and errors:
+        raise RuntimeError("; ".join(errors[:2]))
+    return items
+
+
+# --------------------------------------------------------------------------- #
 # Registry: (name, fetcher, max_age_minutes override or None)
 # --------------------------------------------------------------------------- #
 
@@ -1874,4 +2168,5 @@ SOURCES: list[tuple[str, SourceFn, float | None]] = [
     ("youtube", fetch_youtube, None),
     ("exa", fetch_exa, None),
     ("webz", fetch_webz, None),
+    ("treg", fetch_treg, None),
 ]

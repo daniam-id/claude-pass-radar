@@ -203,7 +203,12 @@ def build_status(
     slow_interval = _env_float("SLOW_SOURCE_INTERVAL_SECONDS", 300.0)
     due_in: dict[str, int] = {}
     for name, _fn, _override in sources.SOURCES:
-        interval = slow_interval if name in run_loop.SLOW_SOURCES else scan_interval
+        if name in run_loop.SOURCE_DEFAULT_INTERVALS:
+            interval = run_loop.SOURCE_DEFAULT_INTERVALS[name]
+        elif name in run_loop.SLOW_SOURCES:
+            interval = slow_interval
+        else:
+            interval = scan_interval
         last = last_run.get(name)
         due_in[name] = 0 if last is None else int(max(0.0, interval - (now - last)))
 
