@@ -1,4 +1,4 @@
-"""Offline unit tests for the extra sources (telegram_embed, bing, youtube)."""
+"""Offline unit tests for the sources in sources.py."""
 
 from __future__ import annotations
 
@@ -9,8 +9,10 @@ import tempfile
 import unittest
 import urllib.error
 import urllib.parse
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import run_loop
 import sources
 from extract import extract_codes
 
@@ -315,6 +317,11 @@ class BingTests(unittest.TestCase):
     </item>
     </channel></rss>"""
 
+    def setUp(self):
+        patcher = patch.object(sources, "_BING_FETCHED_URLS", set())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_parse_bing_rss(self):
         items = sources.parse_bing_rss(self.RSS)
         self.assertEqual(len(items), 2)
@@ -340,9 +347,11 @@ class BingTests(unittest.TestCase):
         with patch.object(sources, "get_text", side_effect=fake_get_text):
             items = sources.fetch_bing(self.NOW, {})
 
-        self.assertEqual(len(calls), 7)
+        rss_calls = [(url, kwargs) for url, kwargs in calls if kwargs["headers"]["Accept"] == "application/rss+xml"]
+        page_calls = [(url, kwargs) for url, kwargs in calls if kwargs["headers"]["Accept"] == "text/html"]
+        self.assertEqual(len(rss_calls), 16)
         queries = []
-        for url, kwargs in calls:
+        for url, kwargs in rss_calls:
             parsed = urllib.parse.urlparse(url)
             self.assertEqual(parsed.netloc, "www.bing.com")
             self.assertEqual(parsed.path, "/search")
@@ -350,12 +359,30 @@ class BingTests(unittest.TestCase):
             self.assertEqual(params["format"], ["rss"])
             self.assertEqual(params["count"], ["50"])
             queries.append(params["q"][0])
-            self.assertEqual(kwargs["headers"]["Accept"], "application/rss+xml")
         self.assertEqual(queries[0], '"claude.ai/referral"')
         for site in ("instagram.com", "x.com", "twitter.com", "threads.net", "tiktok.com", "facebook.com"):
             self.assertIn(f'"claude.ai/referral" site:{site}', queries)
-        self.assertEqual(len(items), 14)
+        for query in (
+            '"claude.ai/referral/"',
+            '"claude.ai/referral" guest pass',
+            '"claude.ai/referral" claude code',
+            "claude guest pass referral",
+            "claude.ai referral free week",
+            "site:t.me claude guest pass",
+            'site:reddit.com "claude.ai/referral"',
+            'site:medium.com "claude.ai/referral"',
+            'site:github.com "claude.ai/referral"',
+        ):
+            self.assertIn(query, queries)
+        self.assertEqual({url for url, _ in page_calls}, {"https://www.instagram.com/p/abc/", "https://example.com/post"})
+        for _url, kwargs in page_calls:
+            self.assertEqual(kwargs["retries"], 0)
+            self.assertEqual(kwargs["timeout"], 10)
+        self.assertEqual(len(items), 34)
         self.assertTrue(all(item.source == "bing" for item in items))
+        page_items = [item for item in items if item.ts == self.NOW]
+        self.assertEqual(len(page_items), 2)
+        self.assertEqual(extract_codes(page_items[0].text), ["AbCdEf1234"])
 
     def test_fetch_bing_partial_failure_keeps_items(self):
         def fake_get_text(url, **kwargs):
@@ -365,12 +392,73 @@ class BingTests(unittest.TestCase):
 
         with patch.object(sources, "get_text", side_effect=fake_get_text):
             items = sources.fetch_bing(self.NOW, {})
-        self.assertEqual(len(items), 12)
+        self.assertEqual(len(items), 31)
 
     def test_fetch_bing_all_fail_raises(self):
         with patch.object(sources, "get_text", side_effect=RuntimeError("down")):
             with self.assertRaises(RuntimeError):
                 sources.fetch_bing(self.NOW, {})
+
+    def test_fetch_bing_rewrites_telegram_links_and_fetches_page(self):
+        rss = """<?xml version="1.0" encoding="utf-8" ?>
+        <rss version="2.0"><channel><title>Bing</title>
+        <item>
+          <title>Telegram post</title>
+          <link>https://t.me/chan/191</link>
+          <description>no code in description</description>
+          <pubDate>Sat, 26 Dec 2026 23:51:00 GMT</pubDate>
+        </item>
+        </channel></rss>"""
+        calls = []
+
+        def fake_get_text(url, **kwargs):
+            calls.append(url)
+            if url.startswith("https://www.bing.com/"):
+                return rss
+            if url == "https://t.me/s/chan":
+                return '<div class="tgme_widget_message_text">https://claude.ai/referral/AbCdEf1234</div>'
+            raise http_error(url)
+
+        with patch.object(sources, "get_text", side_effect=fake_get_text):
+            items = sources.fetch_bing(self.NOW, {})
+
+        self.assertIn("https://t.me/s/chan", calls)
+        self.assertNotIn("https://t.me/chan/191", calls)
+        page_items = [item for item in items if item.ts == self.NOW]
+        self.assertEqual(len(page_items), 1)
+        self.assertEqual(page_items[0].url, "https://t.me/chan/191")
+        self.assertEqual(extract_codes(page_items[0].text), ["AbCdEf1234"])
+
+    def test_fetch_bing_page_fetch_cap_and_seen_set(self):
+        links = "\n".join(
+            f"""<item><title>p{i}</title><link>https://example.com/p{i}</link>
+            <description>none</description></item>"""
+            for i in range(8)
+        )
+        rss = f'<?xml version="1.0"?><rss version="2.0"><channel>{links}</channel></rss>'
+        page_calls = []
+
+        def fake_get_text(url, **kwargs):
+            if url.startswith("https://www.bing.com/"):
+                return rss
+            page_calls.append(url)
+            return "<html>https://claude.ai/referral/AbCdEf1234</html>"
+
+        with patch.object(sources, "get_text", side_effect=fake_get_text):
+            sources.fetch_bing(self.NOW, {})
+            first = list(page_calls)
+            page_calls.clear()
+            sources.fetch_bing(self.NOW, {})
+            second = list(page_calls)
+
+        self.assertEqual(len(first), sources.BING_FETCH_LIMIT)
+        self.assertEqual(len(set(first)), sources.BING_FETCH_LIMIT)
+        self.assertEqual(len(second), 3)
+        self.assertEqual(set(first) | set(second), {f"https://example.com/p{i}" for i in range(8)})
+        page_calls.clear()
+        with patch.object(sources, "get_text", side_effect=fake_get_text):
+            sources.fetch_bing(self.NOW, {})
+        self.assertEqual(page_calls, [])
 
 
 class YoutubeTests(unittest.TestCase):
@@ -598,6 +686,499 @@ class ExaTests(unittest.TestCase):
         self.assertEqual(calls, ["solo"])
 
 
+class GithubTests(unittest.TestCase):
+    NOW = 1798100520.0
+
+    def setUp(self):
+        for patcher in (
+            patch.object(sources, "_GH_TOKEN", None),
+            patch.object(sources.time, "sleep"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_fetch_github_queries_comments_and_token(self):
+        calls = []
+
+        def fake_get_json(url, **kwargs):
+            calls.append((url, kwargs))
+            if "/search/issues?" in url:
+                return {
+                    "items": [
+                        {
+                            "title": "Free pass",
+                            "body": "https://claude.ai/referral/AbCdEf1234",
+                            "created_at": "2026-12-24T08:00:00Z",
+                            "html_url": "https://github.com/a/b/issues/1",
+                            "user": {"login": "alice"},
+                            "comments": 1,
+                            "comments_url": "https://api.github.com/repos/a/b/issues/1/comments",
+                        }
+                    ]
+                }
+            if url.startswith("https://api.github.com/repos/a/b/issues/1/comments"):
+                return [
+                    {
+                        "body": "reply https://claude.ai/referral/QwErTy9876",
+                        "created_at": "2026-12-24T09:00:00Z",
+                        "html_url": "https://github.com/a/b/issues/1#issuecomment-2",
+                        "user": {"login": "bob"},
+                    }
+                ]
+            raise http_error(url)
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            items = sources.fetch_github(self.NOW, {"GITHUB_TOKEN": "tok"})
+
+        search_calls = [(u, k) for u, k in calls if "/search/issues?" in u]
+        comment_calls = [(u, k) for u, k in calls if "/comments" in u]
+        self.assertEqual(len(search_calls), 3)
+        queries = [
+            urllib.parse.parse_qs(urllib.parse.urlparse(u).query)["q"][0]
+            for u, _ in search_calls
+        ]
+        self.assertEqual(queries, list(sources.GITHUB_ISSUE_QUERIES))
+        self.assertIn("claude.ai/referral guest pass", queries)
+        for _u, kwargs in search_calls:
+            self.assertEqual(kwargs["headers"]["Authorization"], "Bearer tok")
+            self.assertEqual(kwargs["headers"]["Accept"], "application/vnd.github+json")
+        self.assertEqual(len(comment_calls), 1)
+        self.assertEqual(comment_calls[0][0], "https://api.github.com/repos/a/b/issues/1/comments?per_page=100")
+        self.assertEqual(len(items), 4)
+        comment_item = next(item for item in items if "#issuecomment" in item.url)
+        self.assertEqual(comment_item.source, "github")
+        self.assertEqual(extract_codes(comment_item.text), ["QwErTy9876"])
+        self.assertEqual(comment_item.ts, sources.parse_iso("2026-12-24T09:00:00Z"))
+        self.assertEqual(comment_item.url, "https://github.com/a/b/issues/1#issuecomment-2")
+        self.assertEqual(comment_item.author, "bob")
+
+    def test_fetch_github_comment_cap(self):
+        issues = [
+            {
+                "title": f"issue {i}",
+                "body": "post",
+                "created_at": "2026-12-24T08:00:00Z",
+                "html_url": f"https://github.com/a/b/issues/{i}",
+                "user": {"login": "u"},
+                "comments": 1,
+                "comments_url": f"https://api.github.com/repos/a/b/issues/{i}/comments",
+            }
+            for i in range(45)
+        ]
+        comment_calls = []
+
+        def fake_get_json(url, **kwargs):
+            if "/search/issues?" in url:
+                query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["q"][0]
+                return {"items": issues if query == sources.GITHUB_ISSUE_QUERIES[0] else []}
+            comment_calls.append(url)
+            return [{"body": "reply", "created_at": "2026-12-24T09:00:00Z", "html_url": "", "user": {"login": "x"}}]
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            items = sources.fetch_github(self.NOW, {"GITHUB_TOKEN": "tok"})
+
+        self.assertEqual(len(comment_calls), 40)
+        self.assertEqual(len(items), 85)
+
+    def test_fetch_github_token_fallback_to_gh_cli(self):
+        calls = []
+
+        def fake_get_json(url, **kwargs):
+            calls.append((url, kwargs))
+            return {"items": []}
+
+        proc = SimpleNamespace(returncode=0, stdout="gh-token\n", stderr="")
+        with patch.object(sources.shutil, "which", return_value="/usr/bin/gh"), patch.object(
+            sources.subprocess, "run", return_value=proc
+        ) as run, patch.object(sources, "get_json", side_effect=fake_get_json):
+            items = sources.fetch_github(self.NOW, {})
+
+        self.assertEqual(items, [])
+        run.assert_called_once_with(["/usr/bin/gh", "auth", "token"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(calls[0][1]["headers"]["Authorization"], "Bearer gh-token")
+
+    def test_gh_binary_falls_back_to_home_local_bin(self):
+        local = os.path.expanduser("~/.local/bin/gh")
+        proc = SimpleNamespace(returncode=0, stdout="gh-token\n", stderr="")
+
+        def fake_isfile(path):
+            return path == local
+
+        with patch.object(sources.shutil, "which", return_value=None), patch.object(
+            sources.os.path, "isfile", side_effect=fake_isfile
+        ), patch.object(sources.os, "access", return_value=True), patch.object(
+            sources.subprocess, "run", return_value=proc
+        ) as run, patch.object(sources, "get_json", return_value={"items": []}):
+            sources.fetch_github(self.NOW, {})
+
+        run.assert_called_once_with([local, "auth", "token"], capture_output=True, text=True, timeout=15)
+
+    def test_fetch_github_without_token_uses_unauthenticated_headers(self):
+        calls = []
+        issue = {
+            "title": "Free pass",
+            "body": "https://claude.ai/referral/AbCdEf1234",
+            "created_at": "2026-12-24T08:00:00Z",
+            "html_url": "https://github.com/a/b/issues/1",
+            "user": {"login": "alice"},
+            "comments": 1,
+            "comments_url": "https://api.github.com/repos/a/b/issues/1/comments",
+        }
+
+        def fake_get_json(url, **kwargs):
+            calls.append((url, kwargs))
+            return {"items": [issue]}
+
+        with patch.object(sources.subprocess, "run", side_effect=FileNotFoundError), patch.object(
+            sources, "get_json", side_effect=fake_get_json
+        ):
+            items = sources.fetch_github(self.NOW, {})
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all("/comments" not in url for url, _ in calls))
+        self.assertNotIn("Authorization", calls[0][1]["headers"])
+        self.assertEqual(len(items), 3)
+
+    def test_fetch_github_rate_limit_stops_search_loop(self):
+        calls = []
+
+        def fake_get_json(url, **kwargs):
+            calls.append(url)
+            raise http_error(url, 403)
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            with self.assertRaises(RuntimeError):
+                sources.fetch_github(self.NOW, {"GITHUB_TOKEN": "tok"})
+        self.assertEqual(len(calls), 1)
+
+
+class GithubCodeTests(unittest.TestCase):
+    NOW = 1798100520.0
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.seen_path = os.path.join(self._tmp.name, "seen.json")
+        for patcher in (
+            patch.object(sources, "_GH_TOKEN", None),
+            patch.object(sources.time, "sleep"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _result(self, repo="owner/repo", path="dir/README.md", fragment="link https://claude.ai/referral/AbCdEf1234"):
+        return {
+            "repository": {"full_name": repo},
+            "path": path,
+            "html_url": f"https://github.com/{repo}/blob/HEAD/{path}",
+            "text_matches": [{"fragment": fragment}],
+        }
+
+    def test_no_token_returns_empty_quietly(self):
+        proc = SimpleNamespace(returncode=1, stdout="", stderr="")
+        with patch.object(sources.subprocess, "run", return_value=proc), patch.object(
+            sources, "get_json"
+        ) as get_json:
+            items = sources.fetch_github_code(self.NOW, {})
+        self.assertEqual(items, [])
+        get_json.assert_not_called()
+
+    def test_search_and_raw_extract_codes(self):
+        search_calls = []
+        raw_calls = []
+
+        def fake_get_json(url, **kwargs):
+            search_calls.append((url, kwargs))
+            return {"items": [self._result()]}
+
+        def fake_get_text(url, **kwargs):
+            raw_calls.append((url, kwargs))
+            return "more https://claude.ai/referral/QwErTy9876"
+
+        env = {"GITHUB_TOKEN": "tok", "STATE_PATH": self.seen_path}
+        with patch.object(sources, "get_json", side_effect=fake_get_json), patch.object(
+            sources, "get_text", side_effect=fake_get_text
+        ):
+            items = sources.fetch_github_code(self.NOW, env)
+
+        self.assertEqual(len(search_calls), 4)
+        queries = []
+        for url, kwargs in search_calls:
+            parsed = urllib.parse.urlparse(url)
+            self.assertEqual(parsed.netloc, "api.github.com")
+            self.assertEqual(parsed.path, "/search/code")
+            queries.append(urllib.parse.parse_qs(parsed.query)["q"][0])
+            self.assertEqual(kwargs["headers"]["Accept"], "application/vnd.github.text-match+json")
+            self.assertEqual(kwargs["headers"]["Authorization"], "Bearer tok")
+        self.assertEqual(queries, list(sources.GITHUB_CODE_QUERIES))
+        self.assertNotIn("claude_invite_contest", queries)
+        self.assertEqual(len(raw_calls), 1)
+        raw_url, raw_kwargs = raw_calls[0]
+        self.assertEqual(raw_url, "https://raw.githubusercontent.com/owner/repo/HEAD/dir/README.md")
+        self.assertEqual(raw_kwargs["retries"], 0)
+        self.assertEqual(len(items), 4)
+        first = items[0]
+        self.assertEqual(first.source, "github_code")
+        self.assertEqual(first.ts, self.NOW)
+        self.assertEqual(first.url, "https://github.com/owner/repo/blob/HEAD/dir/README.md")
+        self.assertEqual(extract_codes(first.text), ["AbCdEf1234", "QwErTy9876"])
+
+    def test_skip_raw_when_fragment_codes_seen(self):
+        with open(self.seen_path, "w", encoding="utf-8") as fh:
+            json.dump({"seen": {"AbCdEf1234": {"detected_at_ts": 1}}}, fh)
+        env = {"GITHUB_TOKEN": "tok", "STATE_PATH": self.seen_path}
+
+        def fake_get_json(url, **kwargs):
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["q"][0]
+            return {"items": [self._result()] if query == sources.GITHUB_CODE_QUERIES[0] else []}
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json), patch.object(
+            sources, "get_text"
+        ) as get_text:
+            items = sources.fetch_github_code(self.NOW, env)
+
+        get_text.assert_not_called()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(extract_codes(items[0].text), ["AbCdEf1234"])
+
+    def test_raw_fetch_cap(self):
+        raw_calls = []
+
+        def fake_get_json(url, **kwargs):
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["q"][0]
+            qi = sources.GITHUB_CODE_QUERIES.index(query)
+            results = [
+                self._result(repo=f"owner/q{qi}-repo{i}", path=f"README{i}.md", fragment="")
+                for i in range(60)
+            ]
+            return {"items": results}
+
+        def fake_get_text(url, **kwargs):
+            raw_calls.append(url)
+            return "nothing"
+
+        env = {"GITHUB_TOKEN": "tok", "STATE_PATH": self.seen_path}
+        with patch.object(sources, "get_json", side_effect=fake_get_json), patch.object(
+            sources, "get_text", side_effect=fake_get_text
+        ):
+            items = sources.fetch_github_code(self.NOW, env)
+
+        self.assertEqual(len(raw_calls), sources.GITHUB_CODE_RAW_LIMIT)
+        self.assertEqual(len(set(raw_calls)), sources.GITHUB_CODE_RAW_LIMIT)
+        self.assertEqual(items, [])
+
+    def test_item_code_cap(self):
+        codes = [f"AbCdEf{i:04d}" for i in range(40)]
+        raw_body = "\n".join(f"https://claude.ai/referral/{code}" for code in codes)
+        results = [self._result(fragment="")]
+
+        def fake_get_json(url, **kwargs):
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["q"][0]
+            return {"items": results if query == sources.GITHUB_CODE_QUERIES[0] else []}
+
+        env = {"GITHUB_TOKEN": "tok", "STATE_PATH": self.seen_path}
+        with patch.object(sources, "get_json", side_effect=fake_get_json), patch.object(
+            sources, "get_text", return_value=raw_body
+        ):
+            items = sources.fetch_github_code(self.NOW, env)
+
+        self.assertEqual(len(items), 1)
+        self.assertGreaterEqual(len(extract_codes(items[0].text)), 30)
+        self.assertLessEqual(len(extract_codes(items[0].text)), 35)
+
+    def test_rate_limit_stops_search_loop(self):
+        calls = []
+
+        def fake_get_json(url, **kwargs):
+            calls.append(url)
+            raise http_error(url, 403)
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            with self.assertRaises(RuntimeError):
+                sources.fetch_github_code(self.NOW, {"GITHUB_TOKEN": "tok", "STATE_PATH": self.seen_path})
+        self.assertEqual(len(calls), 1)
+
+
+class DiscourseTests(unittest.TestCase):
+    NOW = 1798100520.0
+
+    def setUp(self):
+        patcher = patch.object(sources.time, "sleep")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_fetch_discourse_search_latest_and_topics(self):
+        calls = []
+
+        def fake_get_json(url, **kwargs):
+            calls.append(url)
+            parsed = urllib.parse.urlparse(url)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/search.json":
+                if (
+                    parsed.netloc == "forum.referralcodes.com"
+                    and qs.get("q") == ["claude.ai/referral"]
+                    and qs.get("page") == ["1"]
+                ):
+                    return {"topics": [{"id": 5507, "title": "Free week"}]}
+                return {"topics": []}
+            if parsed.path == "/latest.json":
+                if parsed.netloc == "community.wappler.io":
+                    return {
+                        "topics": [
+                            {"id": 65339, "title": "Free Claude Guest Passes"},
+                            {"id": 9, "title": "Unrelated topic"},
+                        ]
+                    }
+                return {"topics": []}
+            if parsed.netloc == "forum.referralcodes.com" and parsed.path == "/t/5507.json":
+                return {
+                    "title": "Free week",
+                    "slug": "free-week",
+                    "post_stream": {
+                        "posts": [
+                            {"cooked": '<p>claim <a href="https://claude.ai/referral/AbCdEf1234">here</a></p>'}
+                        ]
+                    },
+                    "details": {"created_by": {"username": "alice"}},
+                }
+            if parsed.netloc == "community.wappler.io" and parsed.path == "/t/65339.json":
+                return {
+                    "title": "Free Claude Guest Passes",
+                    "slug": "passes",
+                    "post_stream": {"posts": [{"cooked": "<p>https://claude.ai/referral/QwErTy9876</p>"}]},
+                }
+            raise http_error(url)
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            items = sources.fetch_discourse(self.NOW, {})
+
+        self.assertEqual(len(items), 2)
+        by_source = {item.source: item for item in items}
+        forum = by_source["discourse:forum.referralcodes.com"]
+        self.assertEqual(forum.url, "https://forum.referralcodes.com/t/free-week/5507")
+        self.assertEqual(forum.ts, self.NOW)
+        self.assertEqual(forum.author, "alice")
+        self.assertEqual(extract_codes(forum.text), ["AbCdEf1234"])
+        wappler = by_source["discourse:community.wappler.io"]
+        self.assertEqual(wappler.url, "https://community.wappler.io/t/passes/65339")
+        self.assertEqual(extract_codes(wappler.text), ["QwErTy9876"])
+        self.assertFalse(any("/t/9.json" in url for url in calls))
+        self.assertTrue(
+            any(
+                urllib.parse.urlparse(url).path == "/search.json"
+                and urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get("page") == ["2"]
+                for url in calls
+            )
+        )
+
+    def test_fetch_discourse_topic_limit(self):
+        topic_calls = []
+
+        def fake_get_json(url, **kwargs):
+            parsed = urllib.parse.urlparse(url)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/search.json":
+                if (
+                    parsed.netloc == "forum.referralcodes.com"
+                    and qs.get("q") == ["claude.ai/referral"]
+                    and qs.get("page") == ["1"]
+                ):
+                    return {"topics": [{"id": i, "title": "x"} for i in range(1, 26)]}
+                return {"topics": []}
+            if parsed.path == "/latest.json":
+                return {"topics": []}
+            if parsed.path.startswith("/t/"):
+                topic_calls.append(parsed.path)
+                return {
+                    "title": "t",
+                    "slug": "s",
+                    "post_stream": {"posts": [{"cooked": "<p>https://claude.ai/referral/AbCdEf1234</p>"}]},
+                }
+            raise http_error(url)
+
+        with patch.object(sources, "get_json", side_effect=fake_get_json):
+            items = sources.fetch_discourse(self.NOW, {})
+
+        self.assertEqual(len(topic_calls), sources.DISCOURSE_TOPIC_LIMIT)
+        self.assertEqual(len(items), sources.DISCOURSE_TOPIC_LIMIT)
+
+    def test_fetch_discourse_partial_and_all_failure(self):
+        def partial_get_json(url, **kwargs):
+            parsed = urllib.parse.urlparse(url)
+            if parsed.netloc == "forum.referralcodes.com":
+                raise RuntimeError("down")
+            if parsed.path == "/latest.json":
+                return {"topics": [{"id": 65339, "title": "Free Claude Guest Pass"}]}
+            if parsed.path == "/search.json":
+                return {"topics": []}
+            if parsed.path == "/t/65339.json":
+                return {
+                    "title": "Free Claude Guest Pass",
+                    "slug": "passes",
+                    "post_stream": {"posts": [{"cooked": "<p>https://claude.ai/referral/QwErTy9876</p>"}]},
+                }
+            raise http_error(url)
+
+        with patch.object(sources, "get_json", side_effect=partial_get_json):
+            items = sources.fetch_discourse(self.NOW, {})
+        self.assertEqual(len(items), 1)
+        self.assertEqual(extract_codes(items[0].text), ["QwErTy9876"])
+
+        with patch.object(sources, "get_json", side_effect=RuntimeError("down")):
+            with self.assertRaises(RuntimeError):
+                sources.fetch_discourse(self.NOW, {})
+
+
+class StaticPagesTests(unittest.TestCase):
+    NOW = 1798100520.0
+
+    def test_fetch_static_pages_defaults_extra_and_href(self):
+        calls = []
+
+        def fake_get_text(url, **kwargs):
+            calls.append((url, kwargs))
+            if url == "https://tiehoy.com/invites/claude/":
+                return '<html><a href="https://claude.ai/referral/AbCdEf1234">claim</a></html>'
+            if url == "https://example.com/extra":
+                return "<p>https://claude.ai/referral/QwErTy9876</p>"
+            return "<p>nothing here</p>"
+
+        env = {"EXTRA_STATIC_PAGES": "https://example.com/extra, https://example.com/empty"}
+        with patch.object(sources, "get_text", side_effect=fake_get_text):
+            items = sources.fetch_static_pages(self.NOW, env)
+
+        urls = [url for url, _ in calls]
+        for default in sources.STATIC_PAGES:
+            self.assertIn(default, urls)
+        self.assertIn("https://example.com/extra", urls)
+        self.assertIn("https://example.com/empty", urls)
+        self.assertEqual(len(calls), len(sources.STATIC_PAGES) + 2)
+        self.assertEqual(calls[0][1]["timeout"], 20)
+        self.assertIn("text/html", calls[0][1]["headers"]["Accept"])
+        self.assertEqual([item.url for item in items], ["https://tiehoy.com/invites/claude/", "https://example.com/extra"])
+        self.assertTrue(all(item.source == "static_pages" for item in items))
+        self.assertTrue(all(item.ts == self.NOW for item in items))
+        self.assertEqual(extract_codes(items[0].text), ["AbCdEf1234"])
+        self.assertEqual(extract_codes(items[1].text), ["QwErTy9876"])
+
+    def test_fetch_static_pages_partial_and_all_failure(self):
+        def partial_get_text(url, **kwargs):
+            if url == "https://tiehoy.com/invites/claude/":
+                raise RuntimeError("boom")
+            if url == "https://klinch.app/en/blog/claude-code-free/":
+                return "<p>https://claude.ai/referral/AbCdEf1234</p>"
+            return "<p>none</p>"
+
+        with patch.object(sources, "get_text", side_effect=partial_get_text):
+            items = sources.fetch_static_pages(self.NOW, {})
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].url, "https://klinch.app/en/blog/claude-code-free/")
+
+        with patch.object(sources, "get_text", side_effect=RuntimeError("down")):
+            with self.assertRaises(RuntimeError):
+                sources.fetch_static_pages(self.NOW, {})
+
+
 class WebzTests(unittest.TestCase):
     NOW = 1798100520.0
     ENV = {"WEBZ_API_TOKEN": "test-token-123"}
@@ -696,10 +1277,7 @@ class WebzTests(unittest.TestCase):
         )
         for item in items:
             self.assertEqual(item.ts, self.NOW)
-        self.assertEqual(
-            extract_codes(items[2].text),
-            ["h1MpujA-4g"],
-        )
+        self.assertEqual(extract_codes(items[2].text), ["h1MpujA-4g"])
 
     def test_item_text_combines_title_text_and_url_and_uses_discovery_time(self):
         data = {
@@ -716,10 +1294,9 @@ class WebzTests(unittest.TestCase):
             items = sources.fetch_webz(self.NOW, self.ENV)
         self.assertEqual(len(items), 1)
         item = items[0]
-        self.assertEqual(
-            item.text,
-            "Free Claude pass\nclaim now\nhttps://claude.ai/referral/GNnPjENPvw",
-        )
+        self.assertIn("Free Claude pass", item.text)
+        self.assertIn("claim now", item.text)
+        self.assertIn("https://claude.ai/referral/GNnPjENPvw", item.text)
         self.assertEqual(item.ts, self.NOW)
         self.assertEqual(item.url, "https://claude.ai/referral/GNnPjENPvw")
         self.assertEqual(extract_codes(item.text), ["GNnPjENPvw"])
@@ -805,9 +1382,27 @@ class WebzTests(unittest.TestCase):
 class RegistryTests(unittest.TestCase):
     def test_new_sources_registered(self):
         names = {name for name, _fn, _override in sources.SOURCES}
-        self.assertTrue({"telegram_embed", "bing", "youtube", "exa", "webz"} <= names)
+        self.assertTrue(
+            {
+                "telegram_embed",
+                "bing",
+                "youtube",
+                "exa",
+                "github_code",
+                "discourse",
+                "static_pages",
+                "webz",
+            }
+            <= names
+        )
         self.assertIn(("exa", sources.fetch_exa, None), sources.SOURCES)
         self.assertIn(("webz", sources.fetch_webz, None), sources.SOURCES)
+        self.assertIn(("github_code", sources.fetch_github_code, None), sources.SOURCES)
+        self.assertIn(("discourse", sources.fetch_discourse, None), sources.SOURCES)
+        self.assertIn(("static_pages", sources.fetch_static_pages, None), sources.SOURCES)
+
+    def test_new_harvest_sources_are_slow(self):
+        self.assertTrue({"github_code", "discourse", "static_pages"} <= run_loop.SLOW_SOURCES)
 
 
 if __name__ == "__main__":

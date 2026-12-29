@@ -7,6 +7,8 @@ import gzip
 import json
 import os
 import re
+import shutil
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -121,6 +123,48 @@ def parse_relative_age(text: str, now: float) -> float | None:
 
 def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1].lower()
+
+
+_LINK_ATTR_RE = re.compile(r"""(?:href|src|content)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+_RAW_REFERRAL_RE = re.compile(
+    r"claude\.ai(?:\\?/|%2[fF])(?:referral|invite)(?:\\?/|%2[fF])[A-Za-z0-9_-]{6,64}",
+    re.IGNORECASE,
+)
+
+
+def _page_text(raw: object) -> str:
+    s = str(raw or "")
+    text = clean_text(s)
+    extra = _LINK_ATTR_RE.findall(s)
+    extra.extend(_RAW_REFERRAL_RE.findall(s.replace("\\/", "/")))
+    if extra:
+        text = text + "\n" + "\n".join(extra)
+    return text
+
+
+def _code_snippet_text(
+    raw: object, radius: int = 120, max_chars: int = 12000, max_codes: int = 30
+) -> str:
+    text = _page_text(raw)
+    codes = extract_codes(text)
+    if not codes:
+        return ""
+    parts: list[str] = []
+    total = 0
+    for code in codes[:max_codes]:
+        idx = text.find(code)
+        if idx >= 0:
+            start = max(0, idx - radius)
+            end = min(len(text), idx + len(code) + radius)
+            piece = " ".join(text[start:end].split())
+        else:
+            piece = ""
+        if piece and total + len(piece) <= max_chars:
+            parts.append(piece)
+            total += len(piece)
+        else:
+            parts.append(f"https://claude.ai/referral/{code}")
+    return "\n".join(parts)
 
 
 def parse_feed(xml_text: str, source: str) -> list[Item]:
@@ -376,39 +420,244 @@ def fetch_hackernews(now: float, env: Mapping[str, str]) -> list[Item]:
 
 
 # --------------------------------------------------------------------------- #
-# 4. GitHub issues & PRs search
+# 4. GitHub issues, PRs & code search
 # --------------------------------------------------------------------------- #
 
-def fetch_github(now: float, env: Mapping[str, str]) -> list[Item]:
-    headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
-    token = env.get("GITHUB_TOKEN")
+GITHUB_ISSUE_QUERIES = [
+    '"claude.ai/referral"',
+    '"claude.ai/invite"',
+    "claude.ai/referral guest pass",
+]
+GITHUB_CODE_QUERIES = [
+    '"claude.ai/referral"',
+    '"claude.ai/referral/"',
+    '"claude.ai/referral" language:markdown',
+    "claude_code_guest_pass",
+]
+GITHUB_ISSUE_SEARCH_DELAY = 1.5
+GITHUB_CODE_SEARCH_DELAY = 3.0
+GITHUB_COMMENT_LIMIT = 40
+GITHUB_CODE_RAW_LIMIT = 50
+GITHUB_CODE_RAW_DELAY = 0.2
+
+_GH_TOKEN: str | None = None
+
+
+def _gh_binary() -> str:
+    found = shutil.which("gh")
+    if found:
+        return found
+    for candidate in ("~/.local/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"):
+        path = os.path.expanduser(candidate)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return "gh"
+
+
+def _github_token(env: Mapping[str, str]) -> str | None:
+    global _GH_TOKEN
+    token = env.get("GITHUB_TOKEN", "").strip()
+    if token:
+        return token
+    if _GH_TOKEN:
+        return _GH_TOKEN
+    try:
+        proc = subprocess.run(
+            [_gh_binary(), "auth", "token"], capture_output=True, text=True, timeout=15
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode == 0 and proc.stdout.strip():
+        _GH_TOKEN = proc.stdout.strip()
+        return _GH_TOKEN
+    return None
+
+
+def _github_headers(token: str | None, accept: str = "application/vnd.github+json") -> dict[str, str]:
+    headers = {"Accept": accept, "X-GitHub-Api-Version": "2022-11-28"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def fetch_github(now: float, env: Mapping[str, str]) -> list[Item]:
+    token = _github_token(env)
+    headers = _github_headers(token)
     items: list[Item] = []
     errors: list[str] = []
-    for query in ('"claude.ai/referral"', '"claude.ai/invite"'):
+    pending_comments: list[str] = []
+    comment_done: set[str] = set()
+    for qi, query in enumerate(GITHUB_ISSUE_QUERIES):
+        if qi:
+            time.sleep(GITHUB_ISSUE_SEARCH_DELAY)
         params = {"q": query, "sort": "created", "order": "desc", "per_page": "50"}
         url = f"https://api.github.com/search/issues?{urllib.parse.urlencode(params)}"
         try:
             data = get_json(url, headers=headers, timeout=25)
         except Exception as exc:  # noqa: BLE001
             errors.append(str(exc))
+            if isinstance(exc, urllib.error.HTTPError) and exc.code in (403, 429):
+                break
             continue
         for issue in data.get("items") or []:
             text = "\n".join(
                 str(issue.get(k) or "") for k in ("title", "body")
             )
-            if not text.strip():
+            if text.strip():
+                items.append(
+                    Item(
+                        source="github",
+                        text=text,
+                        ts=parse_iso(issue.get("created_at")),
+                        url=str(issue.get("html_url") or ""),
+                        author=str((issue.get("user") or {}).get("login") or ""),
+                    )
+                )
+            comments_url = str(issue.get("comments_url") or "")
+            if (
+                not token
+                or len(pending_comments) >= GITHUB_COMMENT_LIMIT
+                or not issue.get("comments")
+                or not comments_url
+                or comments_url in comment_done
+            ):
                 continue
-            items.append(
-                Item(
-                    source="github",
-                    text=text,
-                    ts=parse_iso(issue.get("created_at")),
-                    url=str(issue.get("html_url") or ""),
-                    author=str((issue.get("user") or {}).get("login") or ""),
+            comment_done.add(comments_url)
+            pending_comments.append(comments_url)
+
+    def fetch_comments(comments_url: str) -> tuple[str, Any, str | None]:
+        sep = "&" if "?" in comments_url else "?"
+        try:
+            data = get_json(f"{comments_url}{sep}per_page=100", headers=headers, timeout=25)
+        except Exception as exc:  # noqa: BLE001
+            return comments_url, None, str(exc)
+        return comments_url, data, None
+
+    if pending_comments:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for _url, comments, err in pool.map(fetch_comments, pending_comments):
+                if err:
+                    errors.append(err)
+                    continue
+                for comment in comments if isinstance(comments, list) else []:
+                    body = str(comment.get("body") or "")
+                    if not body.strip():
+                        continue
+                    items.append(
+                        Item(
+                            source="github",
+                            text=body,
+                            ts=parse_iso(comment.get("created_at")),
+                            url=str(comment.get("html_url") or ""),
+                            author=str((comment.get("user") or {}).get("login") or ""),
+                        )
+                    )
+    if not items and errors:
+        raise RuntimeError("; ".join(errors[:2]))
+    return items
+
+
+def _load_seen_codes(env: Mapping[str, str]) -> set[str]:
+    path = env.get("STATE_PATH", "").strip() or "state/seen.json"
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (FileNotFoundError, ValueError, OSError):
+        return set()
+    seen = data.get("seen") if isinstance(data, dict) else None
+    return set(seen.keys()) if isinstance(seen, dict) else set()
+
+
+def fetch_github_code(now: float, env: Mapping[str, str]) -> list[Item]:
+    token = _github_token(env)
+    if not token:
+        return []
+    headers = _github_headers(token, "application/vnd.github.text-match+json")
+    seen_codes = _load_seen_codes(env)
+    items: list[Item] = []
+    errors: list[str] = []
+    raw_left = GITHUB_CODE_RAW_LIMIT
+    raw_done: set[tuple[str, str]] = set()
+    entries: list[tuple[str, str, str, str | None]] = []
+    for qi, query in enumerate(GITHUB_CODE_QUERIES):
+        if qi:
+            time.sleep(GITHUB_CODE_SEARCH_DELAY)
+        params = {"q": query, "per_page": "100", "page": "1"}
+        url = f"https://api.github.com/search/code?{urllib.parse.urlencode(params)}"
+        try:
+            data = get_json(url, headers=headers, timeout=25)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(str(exc))
+            if isinstance(exc, urllib.error.HTTPError) and exc.code in (403, 429):
+                break
+            continue
+        remaining_queries = len(GITHUB_CODE_QUERIES) - qi
+        query_budget = max(1, raw_left // remaining_queries) if raw_left > 0 else 0
+        for result in (data or {}).get("items") or []:
+            repo = str((result.get("repository") or {}).get("full_name") or "")
+            path = str(result.get("path") or "")
+            fragments = "\n".join(
+                str(tm.get("fragment") or "")
+                for tm in result.get("text_matches") or []
+                if isinstance(tm, dict)
+            )
+            frag_codes = extract_codes(fragments)
+            raw_url: str | None = None
+            key = (repo, path)
+            if repo and path and key not in raw_done:
+                raw_done.add(key)
+                if not (frag_codes and all(code in seen_codes for code in frag_codes)):
+                    if raw_left > 0 and query_budget > 0:
+                        raw_left -= 1
+                        query_budget -= 1
+                        raw_url = (
+                            f"https://raw.githubusercontent.com/{repo}/HEAD/"
+                            f"{urllib.parse.quote(path, safe='/')}"
+                        )
+            entries.append(
+                (
+                    repo,
+                    str(result.get("html_url") or ""),
+                    fragments,
+                    raw_url,
                 )
             )
+
+    raw_texts: dict[str, str] = {}
+
+    def fetch_raw(raw_url: str) -> tuple[str, str | None, str | None]:
+        try:
+            body = get_text(
+                raw_url, timeout=20, headers={"Accept": "text/plain"}, retries=0
+            )
+        except Exception as exc:  # noqa: BLE001
+            return raw_url, None, str(exc)
+        time.sleep(GITHUB_CODE_RAW_DELAY)
+        return raw_url, body, None
+
+    raw_urls = list(dict.fromkeys(raw_url for _repo, _url, _frag, raw_url in entries if raw_url))
+    if raw_urls:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for raw_url, body, err in pool.map(fetch_raw, raw_urls):
+                if err:
+                    errors.append(f"raw {raw_url}: {err}")
+                    continue
+                raw_texts[raw_url] = body or ""
+    for repo, html_url, fragments, raw_url in entries:
+        raw_text = raw_texts.get(raw_url, "") if raw_url else ""
+        combined = "\n".join(part for part in (fragments, raw_text) if part)
+        text = _code_snippet_text(combined) if combined else ""
+        if not text:
+            continue
+        items.append(
+            Item(
+                source="github_code",
+                text=text,
+                ts=now,
+                url=html_url,
+                author=repo,
+            )
+        )
     if not items and errors:
         raise RuntimeError("; ".join(errors[:2]))
     return items
@@ -1101,7 +1350,19 @@ BING_QUERIES = [
     '"claude.ai/referral" site:threads.net',
     '"claude.ai/referral" site:tiktok.com',
     '"claude.ai/referral" site:facebook.com',
+    '"claude.ai/referral/"',
+    '"claude.ai/referral" guest pass',
+    '"claude.ai/referral" claude code',
+    "claude guest pass referral",
+    "claude.ai referral free week",
+    "site:t.me claude guest pass",
+    'site:reddit.com "claude.ai/referral"',
+    'site:medium.com "claude.ai/referral"',
+    'site:github.com "claude.ai/referral"',
 ]
+BING_FETCH_LIMIT = 5
+_BING_FETCHED_URLS: set[str] = set()
+_BING_FETCHED_MAX = 20000
 
 
 def parse_bing_rss(xml_text: str) -> list[Item]:
@@ -1135,9 +1396,34 @@ def parse_bing_rss(xml_text: str) -> list[Item]:
     return items
 
 
+def _bing_fetch_url(link: str) -> str:
+    match = re.match(r"https?://t\.me/([^/?#]+)/(\d+)", link)
+    if match:
+        return f"https://t.me/s/{match.group(1)}"
+    return link
+
+
+def _fetch_bing_page(link: str, now: float) -> Item | None:
+    try:
+        page = get_text(
+            _bing_fetch_url(link),
+            timeout=10,
+            headers={"Accept": "text/html"},
+            retries=0,
+        )
+    except Exception:  # noqa: BLE001 - page fetches are best-effort
+        return None
+    text = _code_snippet_text(page)
+    if not text:
+        return None
+    return Item(source="bing", text=text, ts=now, url=link)
+
+
 def fetch_bing(now: float, env: Mapping[str, str]) -> list[Item]:
     items: list[Item] = []
     errors: list[str] = []
+    candidates: list[str] = []
+    queued: set[str] = set()
     for query in BING_QUERIES:
         params = {"q": query, "format": "rss", "count": "50"}
         url = f"https://www.bing.com/search?{urllib.parse.urlencode(params)}"
@@ -1146,7 +1432,26 @@ def fetch_bing(now: float, env: Mapping[str, str]) -> list[Item]:
         except Exception as exc:  # noqa: BLE001
             errors.append(str(exc))
             continue
-        items.extend(parse_bing_rss(xml_text))
+        parsed = parse_bing_rss(xml_text)
+        items.extend(parsed)
+        for item in parsed:
+            link = item.url
+            if (
+                link.startswith(("http://", "https://"))
+                and link not in _BING_FETCHED_URLS
+                and link not in queued
+            ):
+                queued.add(link)
+                candidates.append(link)
+    if candidates:
+        if len(_BING_FETCHED_URLS) > _BING_FETCHED_MAX:
+            _BING_FETCHED_URLS.clear()
+        selected = candidates[:BING_FETCH_LIMIT]
+        _BING_FETCHED_URLS.update(selected)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for page_item in pool.map(lambda link: _fetch_bing_page(link, now), selected):
+                if page_item is not None:
+                    items.append(page_item)
     if not items and errors:
         raise RuntimeError("; ".join(errors[:2]))
     return items
@@ -1319,7 +1624,136 @@ def fetch_exa(now: float, env: Mapping[str, str]) -> list[Item]:
 
 
 # --------------------------------------------------------------------------- #
-# 18. Webz.io news + forums search API (optional; configured via WEBZ_API_TOKEN)
+# 18. Discourse forums (search.json + latest.json + topic JSON)
+# --------------------------------------------------------------------------- #
+
+DISCOURSE_SITES = ["https://forum.referralcodes.com", "https://community.wappler.io"]
+DISCOURSE_QUERIES = ["claude.ai/referral", "claude guest pass"]
+DISCOURSE_SEARCH_PAGES = 2
+DISCOURSE_TOPIC_LIMIT = 20
+DISCOURSE_DELAY = 0.3
+_DISCOURSE_TITLE_KEYWORDS = ("claude", "guest pass", "referral")
+
+
+def _discourse_topic_item(base: str, host: str, topic_id: int, data: Any, now: float) -> Item | None:
+    if not isinstance(data, dict):
+        return None
+    title = str(data.get("title") or "")
+    posts = (data.get("post_stream") or {}).get("posts") or []
+    parts = [title]
+    for post in posts:
+        if isinstance(post, dict):
+            cooked = str(post.get("cooked") or "")
+            if cooked:
+                parts.append(cooked)
+    text = _code_snippet_text("\n".join(parts))
+    if not text:
+        return None
+    slug = str(data.get("slug") or "")
+    url = f"{base}/t/{slug}/{topic_id}" if slug else f"{base}/t/{topic_id}"
+    author = str(((data.get("details") or {}).get("created_by") or {}).get("username") or "")
+    return Item(source=f"discourse:{host}", text=text, ts=now, url=url, author=author)
+
+
+def fetch_discourse(now: float, env: Mapping[str, str]) -> list[Item]:
+    items: list[Item] = []
+    errors: list[str] = []
+    for base in DISCOURSE_SITES:
+        base = base.rstrip("/")
+        host = urllib.parse.urlparse(base).netloc or base
+        topic_ids: list[int] = []
+        seen_ids: set[int] = set()
+        for query in DISCOURSE_QUERIES:
+            for page in range(1, DISCOURSE_SEARCH_PAGES + 1):
+                url = f"{base}/search.json?{urllib.parse.urlencode({'q': query, 'page': page})}"
+                try:
+                    data = get_json(url, timeout=20)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{host}: {exc}")
+                    break
+                topics = (data or {}).get("topics") if isinstance(data, dict) else None
+                if not topics:
+                    break
+                for topic in topics:
+                    if not isinstance(topic, dict):
+                        continue
+                    tid = topic.get("id")
+                    if isinstance(tid, int) and tid not in seen_ids:
+                        seen_ids.add(tid)
+                        topic_ids.append(tid)
+                time.sleep(DISCOURSE_DELAY)
+        try:
+            latest = get_json(f"{base}/latest.json", timeout=20)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{host}: {exc}")
+            latest = None
+        if isinstance(latest, dict):
+            for topic in latest.get("topics") or []:
+                if not isinstance(topic, dict):
+                    continue
+                title = str(topic.get("title") or "").lower()
+                if not any(keyword in title for keyword in _DISCOURSE_TITLE_KEYWORDS):
+                    continue
+                tid = topic.get("id")
+                if isinstance(tid, int) and tid not in seen_ids:
+                    seen_ids.add(tid)
+                    topic_ids.append(tid)
+        for tid in topic_ids[:DISCOURSE_TOPIC_LIMIT]:
+            try:
+                topic_data = get_json(f"{base}/t/{tid}.json", timeout=20)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{host}/t/{tid}: {exc}")
+                continue
+            item = _discourse_topic_item(base, host, tid, topic_data, now)
+            if item is not None:
+                items.append(item)
+            time.sleep(DISCOURSE_DELAY)
+    if not items and errors:
+        raise RuntimeError("; ".join(errors[:2]))
+    return items
+
+
+# --------------------------------------------------------------------------- #
+# 19. Static public pages with referral links
+# --------------------------------------------------------------------------- #
+
+STATIC_PAGES = [
+    "https://tiehoy.com/invites/claude/",
+    "https://klinch.app/en/blog/claude-code-free/",
+    "https://bestreferrallinks.com/claude-referral-link",
+    "https://community.wappler.io/t/free-claude-guest-passes-first-come-first-served-3-spots/65339.json",
+    "https://forum.referralcodes.com/t/free-week-of-claude-pro-guest-pass-full-pro-incl-claude-code/5507.json",
+]
+
+
+def fetch_static_pages(now: float, env: Mapping[str, str]) -> list[Item]:
+    pages = list(STATIC_PAGES)
+    pages.extend(
+        url.strip() for url in env.get("EXTRA_STATIC_PAGES", "").split(",") if url.strip()
+    )
+    items: list[Item] = []
+    errors: list[str] = []
+    for url in dict.fromkeys(pages):
+        try:
+            body = get_text(
+                url,
+                timeout=20,
+                headers={"Accept": "text/html, application/json;q=0.9, */*;q=0.8"},
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{url}: {exc}")
+            continue
+        text = _code_snippet_text(body)
+        if not text:
+            continue
+        items.append(Item(source="static_pages", text=text, ts=now, url=url))
+    if not items and errors:
+        raise RuntimeError("; ".join(errors[:2]))
+    return items
+
+
+# --------------------------------------------------------------------------- #
+# 20. Webz.io news + forums search API (optional; configured via WEBZ_API_TOKEN)
 # --------------------------------------------------------------------------- #
 
 WEBZ_API_BASE = "https://api.webz.io/api"
@@ -1348,13 +1782,14 @@ def parse_webz_posts(data: Any, source: str, now: float) -> list[Item]:
         title = str(post.get("title") or "")
         text = str(post.get("text") or "")
         url = str(post.get("url") or "")
-        body = "\n".join(part for part in (title, text, url) if part)
-        if not body or not extract_codes(body):
+        combined = "\n".join(part for part in (title, text, url) if part)
+        snippet = _code_snippet_text(combined) if combined else ""
+        if not snippet:
             continue
         items.append(
             Item(
                 source=source,
-                text=body,
+                text=snippet,
                 ts=now,
                 url=url,
                 author=str(post.get("author") or ""),
@@ -1420,6 +1855,7 @@ SOURCES: list[tuple[str, SourceFn, float | None]] = [
     ("reddit_arctic", fetch_reddit_arctic, None),
     ("hackernews", fetch_hackernews, None),
     ("github", fetch_github, None),
+    ("github_code", fetch_github_code, None),
     ("bluesky", fetch_bluesky, None),
     ("mastodon", fetch_mastodon, None),
     ("lemmy", fetch_lemmy, None),
@@ -1433,6 +1869,8 @@ SOURCES: list[tuple[str, SourceFn, float | None]] = [
     ("reddit_oauth", fetch_reddit_oauth, None),
     ("searx", fetch_searx, None),
     ("bing", fetch_bing, None),
+    ("discourse", fetch_discourse, None),
+    ("static_pages", fetch_static_pages, None),
     ("youtube", fetch_youtube, None),
     ("exa", fetch_exa, None),
     ("webz", fetch_webz, None),
