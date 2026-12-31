@@ -9,6 +9,7 @@ import tempfile
 import unittest
 import urllib.error
 import urllib.parse
+from email.utils import formatdate
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -1721,6 +1722,463 @@ class TregTests(unittest.TestCase):
         self.assertNotIn("test-treg-token-123", str(ctx.exception))
 
 
+class ParrainageTests(unittest.TestCase):
+    NOW = 1798100520.0
+    PAGE = """<html><body>
+      <p>Lien de parrainage : https://claude.ai/referral/ZCG1B-1ofA</p>
+      <p>Autre lien: <a href="https://claude.ai/referral/Fh0f3DWMAA?s=claude_ai">claim</a></p>
+      <button class="offer-ref-copy" data-copy="O-dtCtf4ow" data-copy-type="code"><span class="offer-ref-value">O-dtCtf4ow</span> copy</button>
+      <button class="offer-ref-copy" data-copy-type="lien" data-copy="https&#x3A;&#x2F;&#x2F;claude.ai&#x2F;referral&#x2F;0pnSyFsSrg">copy</button>
+      <button class="offer-ref-copy" data-copy="QRR1DS" data-copy-type="code">copy</button>
+      <p>Ancien code QRR1DS sans lien.</p>
+    </body></html>"""
+
+    def test_parse_page_extracts_url_and_data_copy_codes(self):
+        items = sources.parse_parrainage_page(self.PAGE, self.NOW)
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertEqual(item.source, "parrainage")
+        self.assertEqual(item.ts, self.NOW)
+        self.assertEqual(item.url, sources.PARRAINAGE_URL)
+        self.assertTrue(item.strict)
+        self.assertEqual(
+            sorted(extract_codes(item.text, strict=True)),
+            ["0pnSyFsSrg", "Fh0f3DWMAA", "O-dtCtf4ow", "ZCG1B-1ofA"],
+        )
+
+    def test_parse_page_without_codes_returns_no_items(self):
+        page = (
+            "<html><body><p>Code de parrainage QRR1DS</p>"
+            '<button data-copy="QRR1DS" data-copy-type="code">copy</button>'
+            '<button data-copy="https://example.com/not-claude" data-copy-type="lien">copy</button>'
+            "</body></html>"
+        )
+        self.assertEqual(sources.parse_parrainage_page(page, self.NOW), [])
+
+    def test_fetch_parrainage_requests_browser_headers(self):
+        calls = []
+
+        def fake_get_text(url, **kwargs):
+            calls.append((url, kwargs))
+            return self.PAGE
+
+        with patch.object(sources, "get_text", side_effect=fake_get_text):
+            items = sources.fetch_parrainage(self.NOW, {})
+
+        self.assertEqual(len(calls), 1)
+        url, kwargs = calls[0]
+        self.assertEqual(url, "https://parrainage.co/site/claude")
+        self.assertEqual(kwargs["timeout"], 25)
+        self.assertIn("Mozilla/5.0", kwargs["headers"]["User-Agent"])
+        self.assertIn("text/html", kwargs["headers"]["Accept"])
+        self.assertEqual(len(items), 1)
+
+
+class WeirTests(unittest.TestCase):
+    NOW = 1798100520.0
+    ENV = {"WEIR_API_KEY": "weir-test-key"}
+    RESETS = "2026-12-26T08:22:00Z"
+    RESETS_1D = "2026-12-25T08:22:00Z"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.state_path = os.path.join(self._tmp.name, "state", "weir_budget.json")
+        patcher = patch.object(sources, "WEIR_STATE_PATH", self.state_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.calls = []
+        self.usage_remaining = 1856
+        self.usage_resets = self.RESETS
+        self.x_responses = []
+        self.reddit_responses = []
+
+    def _state(self):
+        with open(self.state_path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def _write_state(self, data):
+        os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+        with open(self.state_path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+
+    def _http(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        if url == sources.WEIR_USAGE_URL:
+            body = {
+                "data": {
+                    "freeGrant": {
+                        "granted": 2000,
+                        "remaining": self.usage_remaining,
+                        "resetsAt": self.usage_resets,
+                        "tier": "free",
+                    }
+                }
+            }
+            return json.dumps(body).encode()
+        if url == sources.WEIR_X_URL:
+            if not self.x_responses:
+                return json.dumps({"data": [], "meta": {}}).encode()
+            item = self.x_responses.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            body, headers = item if isinstance(item, tuple) else (item, {})
+            headers_out = kwargs.get("headers_out")
+            if headers_out is not None:
+                headers_out.update(headers)
+            return json.dumps(body).encode()
+        if url == sources.WEIR_REDDIT_URL:
+            if not self.reddit_responses:
+                return json.dumps({"data": []}).encode()
+            item = self.reddit_responses.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            body, headers = item if isinstance(item, tuple) else (item, {})
+            headers_out = kwargs.get("headers_out")
+            if headers_out is not None:
+                headers_out.update(headers)
+            return json.dumps(body).encode()
+        raise AssertionError(url)
+
+    def _fetch(self, now=None, env=None):
+        now = self.NOW if now is None else now
+        with patch.object(sources, "http_get", side_effect=self._http):
+            return sources.fetch_weir(now, self.ENV if env is None else env)
+
+    def _x_error(self, code, headers=None):
+        return urllib.error.HTTPError(
+            sources.WEIR_X_URL, code, "err", headers or {}, io.BytesIO(b"{}")
+        )
+
+    def _reddit_error(self, code, headers=None):
+        return urllib.error.HTTPError(
+            sources.WEIR_REDDIT_URL, code, "err", headers or {}, io.BytesIO(b"{}")
+        )
+
+    @staticmethod
+    def _x_post(code="AbCdEf1234"):
+        return {
+            "text": f"Free Claude guest pass https://claude.ai/referral/{code}",
+            "url": "https://x.com/user/status/1",
+            "createdAt": "2026-12-24T08:20:00Z",
+            "authorHandle": "user",
+            "entities": {"urls": []},
+        }
+
+    @staticmethod
+    def _reddit_post(code="E8rPB6nmxA"):
+        return {
+            "title": "pass",
+            "selftext": f"https://claude.ai/referral/{code}",
+            "permalink": "/r/test/comments/1",
+            "createdAt": "2026-12-24T08:00:00Z",
+        }
+
+    def test_skip_source_when_key_missing(self):
+        for env in ({}, {"WEIR_API_KEY": ""}, {"WEIR_API_KEY": "   "}):
+            with self.assertRaises(sources.SkipSource):
+                sources.fetch_weir(self.NOW, env)
+        self.assertEqual(self.calls, [])
+
+    def test_first_run_fetches_usage_x_and_reddit_with_budget(self):
+        self.x_responses = [
+            ({"data": [self._x_post("AbCdEf1234"), self._x_post("QwErTy9876")], "meta": {}}, {"x-credits-charged": "3"})
+        ]
+        self.reddit_responses = [
+            ({"data": [self._reddit_post("E8rPB6nmxA")]}, {"x-credits-charged": "4"})
+        ]
+        items = self._fetch()
+
+        self.assertEqual(
+            [url for url, _ in self.calls],
+            [sources.WEIR_USAGE_URL, sources.WEIR_X_URL, sources.WEIR_REDDIT_URL],
+        )
+        self.assertEqual(self.calls[0][1]["method"], "GET")
+        for _url, kwargs in self.calls:
+            self.assertEqual(kwargs["headers"]["Authorization"], "Bearer weir-test-key")
+            self.assertEqual(kwargs["retries"], 0)
+        x_body = json.loads(self.calls[1][1]["data"])
+        self.assertEqual(x_body["query"], "url:claude.ai/referral -filter:nativeretweets")
+        self.assertEqual(x_body["since"], "2026-12-24T07:22:00Z")
+        self.assertEqual(x_body["until"], "2026-12-24T08:22:00Z")
+        self.assertEqual(x_body["sort"], "latest")
+        self.assertEqual(x_body["limit"], 20)
+        self.assertNotIn("cursor", x_body)
+        reddit_body = json.loads(self.calls[2][1]["data"])
+        self.assertEqual(reddit_body["sort"], "new")
+        self.assertEqual(reddit_body["time"], "hour")
+        self.assertEqual(reddit_body["limit"], 20)
+
+        self.assertEqual([item.source for item in items], ["weir:x", "weir:x", "weir:reddit"])
+        self.assertEqual(extract_codes(items[0].text), ["AbCdEf1234"])
+        self.assertEqual(extract_codes(items[2].text), ["E8rPB6nmxA"])
+        state = self._state()
+        self.assertEqual(state["day"], "2026-12-24")
+        self.assertEqual(state["spent"], 7)
+        self.assertEqual(state["free_remaining"], 1849)
+        self.assertEqual(state["daily_limit"], 928)
+        self.assertEqual(state["last_x_search"], self.NOW)
+        self.assertEqual(state["last_reddit_search"], self.NOW)
+        self.assertEqual(state["x_checkpoint"], {"completed_at": "2026-12-24T08:22:00Z"})
+        self.assertNotIn("cooldown_until", state)
+        self.assertFalse(os.path.exists(self.state_path + ".tmp"))
+
+    def test_missing_charge_header_uses_estimated_cost(self):
+        self._write_state({"last_reddit_search": self.NOW})
+        self.x_responses = [{"data": [self._x_post("AbCdEf1234"), self._x_post("QwErTy9876")], "meta": {}}]
+        items = self._fetch()
+        self.assertEqual(len(items), 2)
+        state = self._state()
+        self.assertEqual(state["spent"], 3)
+        self.assertEqual(state["free_remaining"], 1853)
+
+    def test_remaining_below_max_charge_skips_before_search(self):
+        self._write_state({"last_reddit_search": self.NOW})
+        self.usage_remaining = 20
+        self.usage_resets = self.RESETS_1D
+        self.x_responses = [{"data": [self._x_post()], "meta": {}}]
+        items = self._fetch()
+        self.assertEqual(items, [])
+        self.assertEqual([url for url, _ in self.calls], [sources.WEIR_USAGE_URL])
+        self.assertEqual(self._state()["free_remaining"], 20)
+
+    def test_reddit_requires_61_credit_headroom(self):
+        self._write_state({"last_x_search": self.NOW, "last_reddit_search": 0})
+        self.usage_remaining = 60
+        self.usage_resets = self.RESETS_1D
+        self.reddit_responses = [{"data": [self._reddit_post()]}]
+        self.assertEqual(self._fetch(), [])
+        self.assertEqual([url for url, _ in self.calls], [sources.WEIR_USAGE_URL])
+
+        self.calls = []
+        self._write_state({"last_x_search": self.NOW, "last_reddit_search": 0})
+        self.usage_remaining = 61
+        items = self._fetch()
+        self.assertEqual([url for url, _ in self.calls], [sources.WEIR_USAGE_URL, sources.WEIR_REDDIT_URL])
+        self.assertEqual(len(items), 1)
+        state = self._state()
+        self.assertEqual(state["spent"], 4)
+        self.assertEqual(state["free_remaining"], 57)
+        self.assertEqual(state["last_reddit_search"], self.NOW)
+
+    def test_daily_budget_pause_and_new_day_reset(self):
+        self._write_state({"day": "2026-12-24", "spent": 50, "last_reddit_search": self.NOW})
+        self.usage_remaining = 85
+        self.usage_resets = self.RESETS
+        self.x_responses = [{"data": [], "meta": {}}]
+        self.assertEqual(self._fetch(), [])
+        self.assertEqual([url for url, _ in self.calls], [sources.WEIR_USAGE_URL])
+        state = self._state()
+        self.assertEqual(state["daily_limit"], 67)
+        self.assertEqual(state["spent"], 50)
+
+        self.calls = []
+        self._write_state({"day": "2026-12-23", "spent": 50, "last_reddit_search": self.NOW})
+        self.x_responses = [({"data": [], "meta": {}}, {"x-credits-charged": "1"})]
+        self._fetch()
+        self.assertEqual([url for url, _ in self.calls], [sources.WEIR_USAGE_URL, sources.WEIR_X_URL])
+        state = self._state()
+        self.assertEqual(state["day"], "2026-12-24")
+        self.assertEqual(state["spent"], 1)
+        self.assertEqual(state["daily_limit"], 42)
+
+    def test_x_search_cadence_is_30_minutes(self):
+        self._write_state({"last_reddit_search": self.NOW})
+        self._fetch(self.NOW)
+        self.assertEqual(len(self.calls), 2)
+        self._fetch(self.NOW + 1799)
+        self.assertEqual(len(self.calls), 2)
+        self._fetch(self.NOW + 1800)
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(self._state()["last_x_search"], self.NOW + 1800)
+
+    def test_reddit_search_cadence_is_daily(self):
+        self._write_state({"last_x_search": self.NOW, "last_reddit_search": 0})
+        self._fetch(self.NOW + 10)
+        self.assertEqual([url for url, _ in self.calls], [sources.WEIR_USAGE_URL, sources.WEIR_REDDIT_URL])
+        self._fetch(self.NOW + 20)
+        self.assertEqual(len(self.calls), 2)
+        self._fetch(self.NOW + 1810)
+        self.assertEqual(
+            [url for url, _ in self.calls],
+            [sources.WEIR_USAGE_URL, sources.WEIR_REDDIT_URL, sources.WEIR_USAGE_URL, sources.WEIR_X_URL],
+        )
+
+    def test_x_search_follows_cursor_and_checkpoints(self):
+        self._write_state({"last_reddit_search": self.NOW})
+        self.x_responses = [
+            ({"data": [self._x_post("AbCdEf1234")], "meta": {"nextCursor": "cursor-1"}}, {"x-credits-charged": "2"}),
+            ({"data": [self._x_post("QwErTy9876")], "meta": {}}, {"x-credits-charged": "2"}),
+        ]
+        items = self._fetch()
+        x_calls = [kwargs for url, kwargs in self.calls if url == sources.WEIR_X_URL]
+        self.assertEqual(len(x_calls), 2)
+        first_body = json.loads(x_calls[0]["data"])
+        second_body = json.loads(x_calls[1]["data"])
+        self.assertNotIn("cursor", first_body)
+        self.assertEqual(second_body["cursor"], "cursor-1")
+        self.assertEqual(first_body["since"], second_body["since"])
+        self.assertEqual(first_body["until"], second_body["until"])
+        self.assertEqual([extract_codes(item.text) for item in items], [["AbCdEf1234"], ["QwErTy9876"]])
+        state = self._state()
+        self.assertEqual(state["spent"], 4)
+        self.assertEqual(state["x_checkpoint"], {"completed_at": "2026-12-24T08:22:00Z"})
+
+    def test_cursor_checkpoint_resumes_after_budget_stops_pages(self):
+        self._write_state({"last_reddit_search": self.NOW})
+        self.usage_remaining = 30
+        self.usage_resets = self.RESETS_1D
+        self.x_responses = [
+            ({"data": [self._x_post("AbCdEf1234")], "meta": {"nextCursor": "cursor-1"}}, {"x-credits-charged": "10"})
+        ]
+        items = self._fetch()
+        self.assertEqual(len(items), 1)
+        x_calls = [kwargs for url, kwargs in self.calls if url == sources.WEIR_X_URL]
+        self.assertEqual(len(x_calls), 1)
+        state = self._state()
+        self.assertEqual(state["free_remaining"], 20)
+        self.assertEqual(
+            state["x_checkpoint"],
+            {
+                "since": "2026-12-24T07:22:00Z",
+                "until": "2026-12-24T08:22:00Z",
+                "cursor": "cursor-1",
+            },
+        )
+
+        self.calls = []
+        self.usage_remaining = 100
+        self.usage_resets = self.RESETS
+        self.x_responses = [({"data": [self._x_post("QwErTy9876")], "meta": {}}, {"x-credits-charged": "2"})]
+        items = self._fetch(self.NOW + 1800)
+        self.assertEqual(len(items), 1)
+        x_calls = [kwargs for url, kwargs in self.calls if url == sources.WEIR_X_URL]
+        self.assertEqual(len(x_calls), 1)
+        body = json.loads(x_calls[0]["data"])
+        self.assertEqual(body["cursor"], "cursor-1")
+        self.assertEqual(body["since"], "2026-12-24T07:22:00Z")
+        self.assertEqual(body["until"], "2026-12-24T08:22:00Z")
+
+    def test_x_search_window_overlaps_ten_minutes_after_completion(self):
+        self._write_state(
+            {
+                "last_reddit_search": self.NOW,
+                "x_checkpoint": {"completed_at": "2026-12-24T08:22:00Z"},
+            }
+        )
+        self._fetch(self.NOW + 1800)
+        x_calls = [kwargs for url, kwargs in self.calls if url == sources.WEIR_X_URL]
+        body = json.loads(x_calls[0]["data"])
+        self.assertEqual(body["since"], "2026-12-24T08:12:00Z")
+        self.assertEqual(body["until"], "2026-12-24T08:52:00Z")
+
+    def test_429_trusts_retry_after_seconds(self):
+        self._write_state({"last_reddit_search": self.NOW})
+        self.x_responses = [self._x_error(429, {"Retry-After": "10"})]
+        with self.assertRaises(urllib.error.HTTPError):
+            self._fetch(self.NOW)
+        state = self._state()
+        self.assertEqual(state["cooldown_until"], self.NOW + 10)
+        self.assertNotIn("last_x_search", state)
+
+        self.assertEqual(self._fetch(self.NOW + 5), [])
+        self.assertEqual(len(self.calls), 2)
+        self.x_responses = [({"data": [], "meta": {}}, {"x-credits-charged": "1"})]
+        self._fetch(self.NOW + 11)
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(self._state()["last_x_search"], self.NOW + 11)
+
+    def test_429_trusts_retry_after_http_date(self):
+        self._write_state({"last_reddit_search": self.NOW})
+        self.x_responses = [self._x_error(429, {"Retry-After": formatdate(self.NOW + 120, usegmt=True)})]
+        with self.assertRaises(urllib.error.HTTPError):
+            self._fetch(self.NOW)
+        self.assertEqual(self._state()["cooldown_until"], self.NOW + 120)
+        self._fetch(self.NOW + 60)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_402_pauses_until_reset_or_24_hours(self):
+        self._write_state({"last_reddit_search": self.NOW})
+        self.x_responses = [self._x_error(402)]
+        with self.assertRaises(urllib.error.HTTPError):
+            self._fetch(self.NOW)
+        self.assertEqual(self._state()["cooldown_until"], self.NOW + 2 * 86400)
+        self._fetch(self.NOW + 3600)
+        self.assertEqual(len(self.calls), 2)
+
+        self.calls = []
+        self.usage_resets = None
+        self._write_state({"last_reddit_search": self.NOW})
+        self.x_responses = [self._x_error(402)]
+        with self.assertRaises(urllib.error.HTTPError):
+            self._fetch(self.NOW)
+        self.assertEqual(self._state()["cooldown_until"], self.NOW + 24 * 3600)
+
+    def test_403_cools_down_six_hours(self):
+        self._write_state({"last_reddit_search": self.NOW})
+        self.x_responses = [self._x_error(403)]
+        with self.assertRaises(urllib.error.HTTPError):
+            self._fetch(self.NOW)
+        self.assertEqual(self._state()["cooldown_until"], self.NOW + 6 * 3600)
+        self._fetch(self.NOW + 6 * 3600 - 1)
+        self.assertEqual(len(self.calls), 2)
+        self.x_responses = [({"data": [], "meta": {}}, {"x-credits-charged": "1"})]
+        self._fetch(self.NOW + 6 * 3600)
+        self.assertEqual(len(self.calls), 4)
+
+    def test_reddit_failure_keeps_x_results_and_does_not_block_x(self):
+        self.x_responses = [
+            ({"data": [self._x_post("AbCdEf1234")], "meta": {}}, {"x-credits-charged": "2"})
+        ]
+        self.reddit_responses = [self._reddit_error(403)]
+        items = self._fetch()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].source, "weir:x")
+        state = self._state()
+        self.assertEqual(state["last_x_search"], self.NOW)
+        self.assertNotIn("last_reddit_search", state)
+        self.assertEqual(state["reddit_cooldown_until"], self.NOW + 6 * 3600)
+        self.assertNotIn("cooldown_until", state)
+
+        self.calls = []
+        self.x_responses = [({"data": [], "meta": {}}, {"x-credits-charged": "1"})]
+        self._fetch(self.NOW + 1800)
+        self.assertEqual(
+            [url for url, _ in self.calls],
+            [sources.WEIR_USAGE_URL, sources.WEIR_X_URL],
+        )
+
+    def test_reddit_refusing_reason_pauses_reddit_24_hours(self):
+        self._write_state({"last_x_search": self.NOW, "last_reddit_search": 0})
+        body = json.dumps({"error": {"details": {"reason": "reddit_refusing"}}}).encode()
+        self.reddit_responses = [
+            urllib.error.HTTPError(
+                sources.WEIR_REDDIT_URL, 403, "err", {}, io.BytesIO(body)
+            )
+        ]
+        with self.assertRaises(urllib.error.HTTPError):
+            self._fetch()
+        state = self._state()
+        self.assertEqual(state["reddit_cooldown_until"], self.NOW + 24 * 3600)
+        self._fetch(self.NOW + 6 * 3600)
+        urls = [url for url, _ in self.calls]
+        self.assertEqual(urls.count(sources.WEIR_REDDIT_URL), 1)
+        self.assertEqual(urls[-2:], [sources.WEIR_USAGE_URL, sources.WEIR_X_URL])
+
+    def test_x_second_page_failure_keeps_first_page(self):
+        self._write_state({"last_reddit_search": self.NOW})
+        self.x_responses = [
+            ({"data": [self._x_post("AbCdEf1234")], "meta": {"nextCursor": "cursor-1"}}, {"x-credits-charged": "2"}),
+            self._x_error(429, {"Retry-After": "10"}),
+        ]
+        items = self._fetch()
+        self.assertEqual(len(items), 1)
+        state = self._state()
+        self.assertEqual(state["last_x_search"], self.NOW)
+        self.assertEqual(state["x_checkpoint"]["cursor"], "cursor-1")
+        self.assertEqual(state["cooldown_until"], self.NOW + 10)
+
+
 class RegistryTests(unittest.TestCase):
     def test_new_sources_registered(self):
         names = {name for name, _fn, _override in sources.SOURCES}
@@ -1733,6 +2191,7 @@ class RegistryTests(unittest.TestCase):
                 "github_code",
                 "discourse",
                 "static_pages",
+                "parrainage",
                 "webz",
                 "treg",
             }
@@ -1744,9 +2203,13 @@ class RegistryTests(unittest.TestCase):
         self.assertIn(("github_code", sources.fetch_github_code, None), sources.SOURCES)
         self.assertIn(("discourse", sources.fetch_discourse, None), sources.SOURCES)
         self.assertIn(("static_pages", sources.fetch_static_pages, None), sources.SOURCES)
+        self.assertIn(("parrainage", sources.fetch_parrainage, None), sources.SOURCES)
 
     def test_new_harvest_sources_are_slow(self):
-        self.assertTrue({"github_code", "discourse", "static_pages", "treg"} <= run_loop.SLOW_SOURCES)
+        self.assertTrue(
+            {"github_code", "discourse", "static_pages", "parrainage", "treg"}
+            <= run_loop.SLOW_SOURCES
+        )
 
 
 if __name__ == "__main__":

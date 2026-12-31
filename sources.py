@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import base64
 import gzip
+import html
 import json
+import logging
+import math
 import os
 import re
 import shutil
@@ -19,7 +22,9 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Mapping
 
-from extract import Item, clean_text, extract_codes
+from extract import Item, clean_text, extract_codes, is_plausible_code
+
+logger = logging.getLogger(__name__)
 
 USER_AGENT = "Mozilla/5.0 (compatible; ClaudePassRadar/1.0; +https://github.com/taintedsilk/claude-pass-radar)"
 
@@ -40,6 +45,7 @@ def http_get(
     retries: int = 1,
     method: str = "GET",
     data: bytes | None = None,
+    headers_out: dict[str, str] | None = None,
 ) -> bytes:
     hdrs = {"User-Agent": USER_AGENT, "Accept": "*/*"}
     if headers:
@@ -50,6 +56,11 @@ def http_get(
             req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 body = resp.read()
+                if headers_out is not None:
+                    headers_out.clear()
+                    headers_out.update(
+                        {str(k).lower(): str(v) for k, v in resp.headers.items()}
+                    )
                 if body[:2] == b"\x1f\x8b":
                     body = gzip.decompress(body)
                 return body
@@ -1168,8 +1179,389 @@ def fetch_news_rss(now: float, env: Mapping[str, str]) -> list[Item]:
 
 
 # --------------------------------------------------------------------------- #
-# 12. X / Reddit keyword search via Weir (optional, throttled by caller)
+# 12. X / Reddit keyword search via Weir (optional, budgeted)
 # --------------------------------------------------------------------------- #
+
+WEIR_API_BASE = "https://api.weirapp.io/v1"
+WEIR_USAGE_URL = f"{WEIR_API_BASE}/usage"
+WEIR_X_URL = f"{WEIR_API_BASE}/x/search"
+WEIR_REDDIT_URL = f"{WEIR_API_BASE}/reddit/search"
+WEIR_STATE_PATH = "state/weir_budget.json"
+WEIR_X_LIMIT = 20
+WEIR_REDDIT_LIMIT = 20
+WEIR_X_RESULT_COST = 1
+WEIR_REDDIT_RESULT_COST = 3
+# Weir serves free accounts in use order; past 50 searches/24h an account only
+# gets leftover capacity. 30-minute gaps = 48 searches/day, inside the good group.
+WEIR_X_GAP_SECONDS = 30 * 60.0
+WEIR_REDDIT_GAP_SECONDS = 24 * 60 * 60.0
+WEIR_X_WINDOW_SECONDS = 60 * 60.0
+WEIR_X_OVERLAP_SECONDS = 10 * 60.0
+WEIR_MAX_PAGES = 5
+WEIR_RETRY_DEFAULT_SECONDS = 30 * 60.0
+WEIR_COOLDOWN_402_SECONDS = 24 * 60 * 60.0
+WEIR_COOLDOWN_403_SECONDS = 6 * 60 * 60.0
+
+
+def _load_weir_state(path: str | None = None) -> dict[str, Any]:
+    path = WEIR_STATE_PATH if path is None else path
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (FileNotFoundError, ValueError, OSError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_weir_state(state: dict[str, Any], path: str | None = None) -> None:
+    path = WEIR_STATE_PATH if path is None else path
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def _weir_number(state: Mapping[str, Any], key: str) -> float:
+    try:
+        value = float(state.get(key) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return value if math.isfinite(value) else 0.0
+
+
+def _weir_retry_after(exc: Exception, now: float) -> float | None:
+    headers = getattr(exc, "headers", None)
+    if headers is None or not hasattr(headers, "get"):
+        return None
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if not raw:
+        return None
+    raw = str(raw).strip()
+    try:
+        seconds = float(raw)
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(raw)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        seconds = dt.timestamp() - now
+    if not math.isfinite(seconds):
+        return None
+    return max(0.0, seconds)
+
+
+def _weir_error_reason(exc: urllib.error.HTTPError) -> str:
+    try:
+        raw = exc.read(4096)
+    except Exception:  # noqa: BLE001 - error body is best effort
+        return ""
+    if not raw:
+        return ""
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return ""
+    details = error.get("details")
+    reason = details.get("reason") if isinstance(details, dict) else None
+    if not reason:
+        reason = error.get("code")
+    return str(reason or "").strip().lower()
+
+
+def _weir_note_http_error(
+    state: dict[str, Any], exc: urllib.error.HTTPError, now: float, scope: str = "x"
+) -> None:
+    code = int(getattr(exc, "code", 0) or 0)
+    until = 0.0
+    if code == 429:
+        retry = _weir_retry_after(exc, now)
+        until = now + (retry if retry is not None else WEIR_RETRY_DEFAULT_SECONDS)
+    elif code == 402:
+        reset = parse_iso(state.get("resets_at"))
+        until = reset if reset is not None and reset > now else now + WEIR_COOLDOWN_402_SECONDS
+    elif code == 403:
+        until = now + WEIR_COOLDOWN_403_SECONDS
+    if _weir_error_reason(exc) == "reddit_refusing":
+        until = max(until, now + 24 * 60 * 60.0)
+    if until > 0:
+        key = "reddit_cooldown_until" if scope == "reddit" and code != 402 else "cooldown_until"
+        state[key] = max(_weir_number(state, key), until)
+        _save_weir_state(state)
+
+
+def _weir_http_json(
+    url: str,
+    *,
+    headers: Mapping[str, str],
+    state: dict[str, Any],
+    now: float,
+    method: str = "GET",
+    data: bytes | None = None,
+    timeout: float = 30,
+    scope: str = "x",
+) -> tuple[Any, dict[str, str]]:
+    response_headers: dict[str, str] = {}
+    try:
+        body = http_get(
+            url,
+            method=method,
+            headers=headers,
+            data=data,
+            timeout=timeout,
+            retries=0,
+            headers_out=response_headers,
+        )
+    except urllib.error.HTTPError as exc:
+        _weir_note_http_error(state, exc, now, scope)
+        raise
+    try:
+        payload = json.loads(body.decode("utf-8", "replace"))
+    except ValueError as exc:
+        raise RuntimeError(f"weir: invalid JSON from {url}: {exc}") from exc
+    return payload, response_headers
+
+
+def _weir_fetch_usage(
+    headers: Mapping[str, str], state: dict[str, Any], now: float
+) -> tuple[int, Any]:
+    data, _headers = _weir_http_json(
+        WEIR_USAGE_URL, headers=headers, state=state, now=now, timeout=20, scope="usage"
+    )
+    grant = ((data or {}).get("data") or {}).get("freeGrant") if isinstance(data, dict) else None
+    if not isinstance(grant, dict):
+        raise RuntimeError("weir: usage response missing freeGrant")
+    remaining = grant.get("remaining")
+    if isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
+        raise RuntimeError("weir: usage response missing freeGrant.remaining")
+    return int(remaining), grant.get("resetsAt")
+
+
+def _weir_prepare_budget(
+    state: dict[str, Any], remaining: int, resets_raw: Any, now: float
+) -> None:
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    if state.get("day") != day:
+        state["day"] = day
+        state["spent"] = 0
+    spent = int(_weir_number(state, "spent"))
+    if resets_raw is None:
+        resets_raw = state.get("resets_at")
+    else:
+        state["resets_at"] = resets_raw
+    resets_at = parse_iso(resets_raw)
+    days_left = max(1, math.ceil((resets_at - now) / 86400.0)) if resets_at is not None else 1
+    state["free_remaining"] = remaining
+    state["daily_limit"] = max(0, (remaining + spent) // days_left)
+
+
+def _weir_can_spend(state: Mapping[str, Any], max_charge: int) -> bool:
+    remaining = state.get("free_remaining")
+    if not isinstance(remaining, int) or remaining < max_charge:
+        return False
+    spent = int(_weir_number(state, "spent"))
+    daily_limit = int(_weir_number(state, "daily_limit"))
+    return spent + max_charge <= daily_limit
+
+
+def _weir_record_charge(
+    state: dict[str, Any],
+    response_headers: Mapping[str, str],
+    posts: int,
+    result_cost: int,
+) -> None:
+    charged: int | None = None
+    raw = response_headers.get("x-credits-charged")
+    if raw is not None:
+        try:
+            value = int(str(raw).strip())
+        except ValueError:
+            value = 0
+        if value > 0:
+            charged = value
+    if charged is None:
+        charged = 1 + posts * result_cost
+    state["spent"] = int(_weir_number(state, "spent")) + charged
+    remaining = state.get("free_remaining")
+    if isinstance(remaining, int):
+        state["free_remaining"] = max(0, remaining - charged)
+    _save_weir_state(state)
+
+
+def _iso_z(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _weir_x_items(posts: Any) -> list[Item]:
+    items: list[Item] = []
+    for post in posts or []:
+        if not isinstance(post, dict):
+            continue
+        parts = [str(post.get("text") or "")]
+        entities = post.get("entities") or {}
+        if isinstance(entities, dict):
+            for url_obj in entities.get("urls") or []:
+                if isinstance(url_obj, dict):
+                    parts.append(
+                        str(
+                            url_obj.get("expandedUrl")
+                            or url_obj.get("expanded_url")
+                            or url_obj.get("url")
+                            or ""
+                        )
+                    )
+                elif isinstance(url_obj, str):
+                    parts.append(url_obj)
+        items.append(
+            Item(
+                source="weir:x",
+                text="\n".join(parts),
+                ts=parse_iso(post.get("createdAt")),
+                url=str(post.get("url") or ""),
+                author=str(post.get("authorHandle") or post.get("handle") or ""),
+            )
+        )
+    return items
+
+
+def _weir_reddit_items(posts: Any) -> list[Item]:
+    items: list[Item] = []
+    for post in posts or []:
+        if not isinstance(post, dict):
+            continue
+        parts = [
+            str(post.get(k) or "")
+            for k in ("title", "selftext", "urlOverriddenByDest", "url")
+        ]
+        permalink = str(post.get("permalink") or "")
+        items.append(
+            Item(
+                source="weir:reddit",
+                text="\n".join(parts),
+                ts=parse_iso(post.get("createdAt")),
+                url=f"https://www.reddit.com{permalink}" if permalink else str(post.get("url") or ""),
+            )
+        )
+    return items
+
+
+def _weir_search_x(
+    headers: Mapping[str, str], state: dict[str, Any], now: float
+) -> tuple[list[Item], bool]:
+    earliest = now - WEIR_X_WINDOW_SECONDS
+    previous = state.get("x_checkpoint")
+    if not isinstance(previous, dict):
+        previous = {}
+    prev_since = parse_iso(previous.get("since"))
+    prev_until = parse_iso(previous.get("until"))
+    prev_cursor = previous.get("cursor")
+    if (
+        prev_cursor
+        and prev_since is not None
+        and prev_until is not None
+        and prev_until >= earliest
+    ):
+        since_ts = prev_since
+        until_ts = prev_until
+        cursor: str | None = str(prev_cursor)
+    else:
+        completed = parse_iso(previous.get("completed_at"))
+        since_ts = max(earliest, completed - WEIR_X_OVERLAP_SECONDS) if completed is not None else earliest
+        until_ts = now
+        cursor = None
+    since = _iso_z(since_ts)
+    until = _iso_z(until_ts)
+    items: list[Item] = []
+    answered = False
+    max_charge = 1 + WEIR_X_LIMIT * WEIR_X_RESULT_COST
+    for page in range(WEIR_MAX_PAGES):
+        if not _weir_can_spend(state, max_charge):
+            break
+        body: dict[str, Any] = {
+            "query": "url:claude.ai/referral -filter:nativeretweets",
+            "since": since,
+            "until": until,
+            "sort": "latest",
+            "limit": WEIR_X_LIMIT,
+        }
+        if cursor:
+            body["cursor"] = cursor
+        try:
+            data, response_headers = _weir_http_json(
+                WEIR_X_URL,
+                headers=headers,
+                state=state,
+                now=now,
+                method="POST",
+                data=json.dumps(body).encode(),
+                timeout=30,
+            )
+        except Exception as exc:  # noqa: BLE001 - keep pages already fetched
+            if page == 0:
+                raise
+            logger.warning("weir: X search page %s failed: %s", page + 1, exc)
+            break
+        answered = True
+        posts = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(posts, list):
+            raise RuntimeError("weir: X search response missing posts")
+        items.extend(_weir_x_items(posts))
+        _weir_record_charge(state, response_headers, len(posts), WEIR_X_RESULT_COST)
+        meta = data.get("meta") if isinstance(data, dict) else None
+        next_cursor = meta.get("nextCursor") if isinstance(meta, dict) else None
+        cursor = str(next_cursor) if next_cursor else None
+        if cursor:
+            state["x_checkpoint"] = {"since": since, "until": until, "cursor": cursor}
+            _save_weir_state(state)
+        else:
+            break
+    if answered:
+        state["last_x_search"] = now
+        if cursor:
+            state["x_checkpoint"] = {"since": since, "until": until, "cursor": cursor}
+        else:
+            state["x_checkpoint"] = {"completed_at": until}
+        _save_weir_state(state)
+    return items, answered
+
+
+def _weir_search_reddit(
+    headers: Mapping[str, str], state: dict[str, Any], now: float
+) -> list[Item]:
+    body = {
+        "query": 'url:claude.ai/referral OR "claude.ai/referral/"',
+        "sort": "new",
+        "time": "hour",
+        "limit": WEIR_REDDIT_LIMIT,
+    }
+    data, response_headers = _weir_http_json(
+        WEIR_REDDIT_URL,
+        headers=headers,
+        state=state,
+        now=now,
+        method="POST",
+        data=json.dumps(body).encode(),
+        timeout=30,
+        scope="reddit",
+    )
+    posts = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(posts, list):
+        raise RuntimeError("weir: Reddit search response missing posts")
+    items = _weir_reddit_items(posts)
+    _weir_record_charge(state, response_headers, len(posts), WEIR_REDDIT_RESULT_COST)
+    return items
+
 
 def fetch_weir(now: float, env: Mapping[str, str]) -> list[Item]:
     key = env.get("WEIR_API_KEY", "").strip()
@@ -1180,70 +1572,40 @@ def fetch_weir(now: float, env: Mapping[str, str]) -> list[Item]:
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
-    items: list[Item] = []
-    since = datetime.fromtimestamp(now - 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z")
-    until = datetime.fromtimestamp(now, tz=timezone.utc).isoformat().replace("+00:00", "Z")
-    x_body = {
-        "query": "url:claude.ai/referral -filter:nativeretweets",
-        "since": since,
-        "until": until,
-        "sort": "latest",
-        "limit": 20,
-    }
-    x_data = get_json(
-        "https://api.weirapp.io/v1/x/search",
-        method="POST",
-        data=json.dumps(x_body).encode(),
-        headers=headers,
-        timeout=30,
+    state = _load_weir_state()
+    if _weir_number(state, "cooldown_until") > now:
+        return []
+    x_due = now - _weir_number(state, "last_x_search") >= WEIR_X_GAP_SECONDS
+    reddit_due = (
+        now - _weir_number(state, "last_reddit_search") >= WEIR_REDDIT_GAP_SECONDS
+        and _weir_number(state, "reddit_cooldown_until") <= now
     )
-    for post in (x_data or {}).get("data") or []:
-        parts = [str(post.get("text") or "")]
-        entities = post.get("entities") or {}
-        for url_obj in entities.get("urls") or []:
-            if isinstance(url_obj, dict):
-                parts.append(str(url_obj.get("expandedUrl") or url_obj.get("expanded_url") or url_obj.get("url") or ""))
-            elif isinstance(url_obj, str):
-                parts.append(url_obj)
-        items.append(
-            Item(
-                source="weir:x",
-                text="\n".join(parts),
-                ts=parse_iso(post.get("createdAt")),
-                url=str(post.get("url") or ""),
-                author=str(post.get("authorHandle") or post.get("handle") or ""),
-            )
-        )
-    try:
-        r_body = {
-            "query": 'url:claude.ai/referral OR "claude.ai/referral/"',
-            "sort": "new",
-            "time": "hour",
-            "limit": 20,
-        }
-        r_data = get_json(
-            "https://api.weirapp.io/v1/reddit/search",
-            method="POST",
-            data=json.dumps(r_body).encode(),
-            headers=headers,
-            timeout=30,
-        )
-        for post in (r_data or {}).get("data") or []:
-            parts = [
-                str(post.get(k) or "")
-                for k in ("title", "selftext", "urlOverriddenByDest", "url")
-            ]
-            permalink = str(post.get("permalink") or "")
-            items.append(
-                Item(
-                    source="weir:reddit",
-                    text="\n".join(parts),
-                    ts=parse_iso(post.get("createdAt")),
-                    url=f"https://www.reddit.com{permalink}" if permalink else str(post.get("url") or ""),
-                )
-            )
-    except Exception:  # noqa: BLE001 - keep X results if Reddit search fails
-        pass
+    if not x_due and not reddit_due:
+        return []
+    remaining, resets_raw = _weir_fetch_usage(headers, state, now)
+    _weir_prepare_budget(state, remaining, resets_raw, now)
+    _save_weir_state(state)
+    items: list[Item] = []
+    x_answered = False
+    if x_due:
+        if _weir_can_spend(state, 1 + WEIR_X_LIMIT * WEIR_X_RESULT_COST):
+            x_items, x_answered = _weir_search_x(headers, state, now)
+            items.extend(x_items)
+        else:
+            logger.info("weir: X search skipped (credit budget)")
+    if reddit_due:
+        if _weir_can_spend(state, 1 + WEIR_REDDIT_LIMIT * WEIR_REDDIT_RESULT_COST):
+            try:
+                items.extend(_weir_search_reddit(headers, state, now))
+                state["last_reddit_search"] = now
+                _save_weir_state(state)
+            except Exception as exc:  # noqa: BLE001 - keep X results
+                if not x_answered:
+                    raise
+                logger.warning("weir: Reddit search failed: %s", exc)
+        else:
+            logger.info("weir: Reddit search skipped (credit budget)")
+    _save_weir_state(state)
     return items
 
 
@@ -1753,6 +2115,62 @@ def fetch_static_pages(now: float, env: Mapping[str, str]) -> list[Item]:
 
 
 # --------------------------------------------------------------------------- #
+# 19b. parrainage.co Claude referral listing
+# --------------------------------------------------------------------------- #
+
+PARRAINAGE_URL = "https://parrainage.co/site/claude"
+PARRAINAGE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
+_PARRAINAGE_TAG_RE = re.compile(r"<[^>]*\bdata-copy\s*=[^>]*>", re.IGNORECASE)
+_PARRAINAGE_ATTR_RE = re.compile(r"""([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+
+
+def _parrainage_data_copy_values(page: str) -> list[tuple[str, str]]:
+    values: list[tuple[str, str]] = []
+    for tag in _PARRAINAGE_TAG_RE.findall(page):
+        attrs: dict[str, str] = {}
+        for match in _PARRAINAGE_ATTR_RE.finditer(tag):
+            value = match.group(2) if match.group(2) is not None else match.group(3)
+            attrs[match.group(1).lower()] = html.unescape(value or "")
+        copy = attrs.get("data-copy", "").strip()
+        if copy:
+            values.append((attrs.get("data-copy-type", "").strip().lower(), copy))
+    return values
+
+
+def parse_parrainage_page(page: str, now: float) -> list[Item]:
+    text = _page_text(page)
+    extra: list[str] = []
+    for kind, value in _parrainage_data_copy_values(page):
+        if kind == "lien":
+            extra.append(value)
+        # Bare Claude referral codes are 10 characters; shorter codes are other programs.
+        elif kind == "code" and len(value) == 10 and is_plausible_code(value, strict=True):
+            extra.append(f"https://claude.ai/referral/{value}")
+    if extra:
+        text = text + "\n" + "\n".join(extra)
+    codes = extract_codes(text, strict=True)
+    if not codes:
+        return []
+    snippet = _code_snippet_text(text)
+    present = set(extract_codes(snippet, strict=True))
+    missing = [f"https://claude.ai/referral/{code}" for code in codes if code not in present]
+    if missing:
+        snippet = "\n".join(part for part in (snippet, *missing) if part)
+    return [Item(source="parrainage", text=snippet, ts=now, url=PARRAINAGE_URL, strict=True)]
+
+
+def fetch_parrainage(now: float, env: Mapping[str, str]) -> list[Item]:
+    page = get_text(PARRAINAGE_URL, timeout=25, headers=PARRAINAGE_HEADERS)
+    return parse_parrainage_page(page, now)
+
+
+# --------------------------------------------------------------------------- #
 # 20. Webz.io news + forums search API (optional; configured via WEBZ_API_TOKEN)
 # --------------------------------------------------------------------------- #
 
@@ -2165,6 +2583,7 @@ SOURCES: list[tuple[str, SourceFn, float | None]] = [
     ("bing", fetch_bing, None),
     ("discourse", fetch_discourse, None),
     ("static_pages", fetch_static_pages, None),
+    ("parrainage", fetch_parrainage, None),
     ("youtube", fetch_youtube, None),
     ("exa", fetch_exa, None),
     ("webz", fetch_webz, None),

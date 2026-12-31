@@ -284,6 +284,29 @@ class RunLoopTests(unittest.TestCase):
             only7 = set(scan7.call_args.args[0].only.split(","))
             self.assertIn("treg", only7)
 
+    def test_parrainage_is_slow_with_900_default_and_override_respected(self):
+        self.assertIn("parrainage", run_loop.SLOW_SOURCES)
+        self.assertEqual(run_loop.SOURCE_DEFAULT_INTERVALS["parrainage"], 900.0)
+        self._tick(self.NOW)
+        scan, _ = self._tick(self.NOW + 300)
+        only = set(scan.call_args.args[0].only.split(","))
+        self.assertNotIn("parrainage", only)
+        scan2, _ = self._tick(self.NOW + 899)
+        only2 = set(scan2.call_args.args[0].only.split(","))
+        self.assertNotIn("parrainage", only2)
+        scan3, _ = self._tick(self.NOW + 900)
+        only3 = set(scan3.call_args.args[0].only.split(","))
+        self.assertIn("parrainage", only3)
+        with patch.dict(
+            os.environ, {"SOURCE_INTERVAL_SECONDS": "parrainage=1800"}, clear=False
+        ):
+            scan4, _ = self._tick(self.NOW + 2699)
+            only4 = set(scan4.call_args.args[0].only.split(","))
+            self.assertNotIn("parrainage", only4)
+            scan5, _ = self._tick(self.NOW + 2700)
+            only5 = set(scan5.call_args.args[0].only.split(","))
+            self.assertIn("parrainage", only5)
+
     def test_slow_sources_throttled_for_300_seconds(self):
         self._tick(self.NOW)
         scan, _ = self._tick(self.NOW + 60)

@@ -23,7 +23,7 @@ from typing import Any, Mapping
 
 import sources
 import wa_notify
-from extract import Item, clean_text, code_snippet, extract_codes
+from extract import Item, clean_text, code_snippet, explicitly_unavailable, extract_codes
 
 DEFAULT_MAX_AGE_MINUTES = 30.0
 DEFAULT_VERIFY_MAX_PER_SCAN = 10
@@ -94,6 +94,8 @@ def aggregate_items(
             ts = now
         age = now - ts
         if age > limit_minutes * 60:
+            continue
+        if explicitly_unavailable(item.text):
             continue
         codes = extract_codes(item.text, strict=item.strict)
         if not codes:
