@@ -43,6 +43,25 @@ class ExtractTests(unittest.TestCase):
     def test_clean_text_strips_scripts(self):
         self.assertNotIn("evil", extract.clean_text("<script>evil()</script><p>hi</p>"))
 
+    def test_explicitly_unavailable_phrases(self):
+        for text in (
+            "All 5 passes have been used",
+            "all codes claimed",
+            "already redeemed",
+            "no guest passes left",
+            "no longer valid",
+            "expired",
+            "全部领完",
+            "已失效",
+        ):
+            self.assertTrue(extract.explicitly_unavailable(text), text)
+        for text in (
+            "Free Claude guest pass https://claude.ai/referral/AbCdEf1234",
+            "I used Claude to write this",
+            "passes are available now",
+        ):
+            self.assertFalse(extract.explicitly_unavailable(text), text)
+
 
 class DirectoryTests(unittest.TestCase):
     def test_next_data_parsing(self):
@@ -162,6 +181,17 @@ class AggregateTests(unittest.TestCase):
         item = Item("some_source", "https://claude.ai/referral/AbCdEf1234", None)
         self.assertEqual(radar.aggregate_items([item], now), {})
         self.assertIn("AbCdEf1234", radar.aggregate_items([item], now, allow_undated=True))
+
+    def test_explicitly_unavailable_items_skipped(self):
+        now = 1_800_000_000.0
+        items = [
+            Item("weir:x", "All 5 passes have been used https://claude.ai/referral/AbCdEf1234", now - 60),
+            Item("telegram:chan", "全部领完 https://claude.ai/referral/QwErTy9876", now - 60),
+            Item("reddit_oauth", "already claimed https://claude.ai/referral/E8rPB6nmxA", now - 60),
+            Item("weir:x", "Free Claude guest pass https://claude.ai/referral/Zn3mPq7RsT", now - 60),
+        ]
+        cands = radar.aggregate_items(items, now, max_age_minutes=30)
+        self.assertEqual(sorted(cands), ["Zn3mPq7RsT"])
 
 
 if __name__ == "__main__":

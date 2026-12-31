@@ -19,11 +19,12 @@ import wa_state
 logger = logging.getLogger(__name__)
 
 LOOP_PATH = "state/loop.json"
-SLOW_SOURCES = {"github", "github_code", "discourse", "static_pages", "weir", "reddit_oauth", "searx", "webz", "treg"}
+SLOW_SOURCES = {"github", "github_code", "discourse", "static_pages", "parrainage", "weir", "reddit_oauth", "searx", "webz", "treg"}
 # Treg free tier: 30 web-search calls/day, 200 social calls/day shared, 350 total/day,
 # 50/hour. 4 calls/run every 3600s = 24 runs/day (96 calls, ~4/hour), under every limit.
 # Override with SOURCE_INTERVAL_SECONDS=treg=<seconds>.
-SOURCE_DEFAULT_INTERVALS = {"treg": 3600.0}
+# Parrainage is a cheap static listing page; 900s keeps it fresh without hammering it.
+SOURCE_DEFAULT_INTERVALS = {"treg": 3600.0, "parrainage": 900.0}
 PENDING_MAX_AGE_SECONDS = 30 * 60
 BACKOFF_BASE_SECONDS = 30.0
 BACKOFF_MAX_SECONDS = 10 * 60.0

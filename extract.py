@@ -21,6 +21,15 @@ _ENCODED_RE = re.compile(
     r"claude\.ai(?:%2f|/)(?:referral|invite)(?:%2f|/)([A-Za-z0-9_-]{6,64})",
     re.IGNORECASE,
 )
+_EXPLICITLY_UNAVAILABLE_RE = re.compile(
+    r"\b(?:all\s+(?:\d+\s+)?(?:passes|referrals|codes|links)\s+(?:have\s+been\s+|are\s+)?(?:used|claimed|taken)"
+    r"|already\s+(?:claimed|redeemed|used|taken)"
+    r"|no\s+(?:guest\s+)?passes\s+left"
+    r"|no\s+longer\s+(?:valid|available)"
+    r"|expired)\b"
+    r"|全部领完|全部用完|已失效|已领完",
+    re.IGNORECASE,
+)
 
 PLACEHOLDER_CODES = {
     "example",
@@ -132,6 +141,11 @@ def is_plausible_code(code: str, strict: bool = False) -> bool:
     if strict and not _has_two_categories(code):
         return False
     return True
+
+
+def explicitly_unavailable(text: object) -> bool:
+    """True when text says the offers are already claimed, used up, or expired."""
+    return bool(_EXPLICITLY_UNAVAILABLE_RE.search(str(text or "")))
 
 
 def extract_codes(raw: object, strict: bool = False) -> list[str]:
